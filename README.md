@@ -9,10 +9,34 @@ its touch screen and maps buttons, knobs and touches to actions provided by plug
 - `lppy/daemon/app.py` – the daemon. Reads `~/.config/ldpy.toml`, loads plugins, detects devices
   (hot-plug, checked every second) and runs the async tasks. `SIGUSR1` reloads the configuration,
   `SIGINT`/`SIGTERM` exit.
-- `lppy/driver/` – the device protocol (`devices.py`), communication and repaint tasks
+- `lppy/driver/` – the device protocol (`devices.py`), communication, state and repaint tasks
   (`tasks.py`), command codes (`consts.py`), pages and action resolvers.
 - `lppy/plugins/` – actions you can bind to keys and knobs: `pulseaudio`, `spotify`,
   `playerctl`, `obs`, `runscript`, `pages` (and an unfinished `rest`).
+
+Each connected device runs three tasks:
+
+- `communicate` reads button presses, knob turns and touches and passes them to the resolvers.
+- `repaint_task` builds a frame every 0.1 s from `get_paint_configuration()` of every resolver
+  and sends the parts that changed.
+- `state_task` fetches external state (volume, player status, OBS scene, ...). A resolver that
+  shows such state sets `state_interval` and fetches it in `async def update_state()`; the task
+  calls it at most once per interval and right after an action on that resolver.
+
+`get_paint_configuration()` runs on every frame, so it should only read state stored by
+`update_state()`. Waiting on a program or service there blocks the event loop, which also delays
+button presses.
+
+## Configuration
+
+`~/.config/ldpy.toml` lists the devices, and for each device a configuration with its pages and the
+plugin action bound to every key and knob. Device configuration options handled by the driver:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `brightness` | not set | screen brightness sent on connect |
+| `partial_repaint` | `true` | send only changed screen areas; `false` sends the whole screen on every change |
+| `connection` | `{}` | extra arguments for the serial connection, such as `baudrate` |
 
 ## Loupedeck Live protocol
 
@@ -102,8 +126,13 @@ All multi-byte integers are big-endian.
 - One 480×270 screen, display id `b"\x00M"`.
 - Pixel format: `BGR;16` (16-bit RGB565, 2 bytes per pixel), so a full frame is
   480 × 270 × 2 bytes.
-- lppy always sends the full screen (`x = 0`, `y = 0`, `width = 480`, `height = 270`). It keeps
-  two buffers and skips the write when nothing changed.
+- `x`, `y`, `width` and `height` in `FRAMEBUFF` select the area to update, so a part of the screen
+  can be sent on its own. The device shows the new pixels without a separate `DRAW` command.
+- lppy sends the whole screen on the first frame and after a page change. After that it sends
+  only the areas of the keys and knobs whose image changed (a key is 84×84, about 14 KB, against
+  about 259 KB for the whole screen), and nothing when nothing changed. Set
+  `partial_repaint = false` in the device configuration to send the whole screen on every change
+  instead.
 
 Screen areas used to map touches to controls (`x`, `y`, `width`, `height`):
 
