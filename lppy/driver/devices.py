@@ -91,7 +91,6 @@ class LPDevice:
     async def repaint_buffer(self):
         old_buffer = self.screen_buffers[self.current_buffer]
         self.current_buffer = (self.current_buffer + 1) % 2
-        self.screen_buffers[self.current_buffer] = self._new_image()
         for resolver in self.pages[self.current_page].get_all_graphic_resolvers():
             image, box = resolver.draw_image()
             if image:

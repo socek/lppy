@@ -1,6 +1,7 @@
 from asyncio import TaskGroup
 from asyncio import ensure_future
-from asyncio import get_event_loop
+from asyncio import new_event_loop
+from asyncio import set_event_loop
 from asyncio import sleep
 from importlib import import_module
 from os.path import dirname
@@ -33,7 +34,7 @@ class Application:
             lp_config = self._configuration.get("configs", {}).get(conf.get("config"), {})
             lp.setUp(self, lp_config, conf["url"])
             if lp.name in self.devices and self.devices[lp.name].state:
-                continue
+                 continue
             if not lp.connection_exists():
                 continue
             self.devices[lp.name] = lp
@@ -96,7 +97,9 @@ class Application:
         self.init()
         while self.state in (State.BEFORE_START, State.RUNNING, State.RESTART):
             self.refresh()
-            get_event_loop().run_until_complete(ensure_future(self.run_all_tasks()))
+            loop = new_event_loop()
+            set_event_loop(loop)
+            loop.run_until_complete(ensure_future(self.run_all_tasks()))
 
 
 def get_plugins():

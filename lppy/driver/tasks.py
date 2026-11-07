@@ -31,7 +31,11 @@ async def communicate(device: LPDevice):
         except SerialException:
             device.state = False
             break
-        assert result[0] == 130
+        try:
+            assert result[0] == 130
+        except AssertError:
+            ic(result[0])
+            raise
         payloud_length = result[1] - 1
         payload = await wait_for(device.reader.read(payloud_length), timeout=device.timeout)
         await device.handle_command(payload)
