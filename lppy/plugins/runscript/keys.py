@@ -3,6 +3,7 @@ from asyncio import create_task
 from asyncio import sleep
 from asyncio import subprocess
 
+from lppy.driver.action_resolvers import ConfigField
 from lppy.driver.action_resolvers import ScreenKey
 
 
@@ -21,6 +22,8 @@ async def run(cmd):
 
 
 class ExecSK(ScreenKey):
+    config_fields = (ConfigField("cmd", "Command", help="Run by the shell when the key is touched"),)
+
     def __init__(self):
         super().__init__()
         self._task = None

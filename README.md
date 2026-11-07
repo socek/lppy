@@ -38,6 +38,32 @@ plugin action bound to every key and knob. Device configuration options handled 
 | `partial_repaint` | `true` | send only changed screen areas; `false` sends the whole screen on every change |
 | `connection` | `{}` | extra arguments for the serial connection, such as `baudrate` |
 
+## Configuration editor
+
+`lppy/gui/` is a GTK 4 / libadwaita editor for `~/.config/ldpy.toml`:
+
+```
+poetry run python -m lppy.gui            # or: poetry run lppy-config (after poetry install)
+poetry run python -m lppy.gui other.toml # edit another file
+```
+
+- **Layout** shows the device: six knobs, twelve touch keys and eight round buttons. Click a
+  control to choose its action, label and settings. Only actions that fit the control are
+  offered (screen key, knob or button). Pages and configurations can be added and removed.
+- **Settings** edits the devices (serial port and configuration), brightness, partial repaint
+  and the plugin settings in `[plugins]`.
+- **Save** (Ctrl+S) writes the file; the refresh button also restarts `lppy.service`, so the
+  daemon uses the new configuration. The first save keeps the previous file as `ldpy.toml.bak`.
+
+The file is edited with tomlkit, so comments and the layout of unchanged parts stay as they were.
+The form for each action comes from the `config_fields` of its resolver class, so a new plugin
+shows up in the editor by declaring its fields:
+
+```python
+class ExecSK(ScreenKey):
+    config_fields = (ConfigField("cmd", "Command", help="Run by the shell when the key is touched"),)
+```
+
 ## Loupedeck Live protocol
 
 This is the protocol as implemented in `lppy/driver/`. It was not taken from official

@@ -3,6 +3,7 @@ from asyncio import subprocess
 from asyncio import wait_for
 from time import monotonic
 
+from lppy.driver.action_resolvers import ConfigField
 from lppy.driver.action_resolvers import ScreenKey
 
 PLAYERCTL = "/usr/bin/playerctl"
@@ -57,6 +58,11 @@ async def get_status(player: str | None) -> str | None:
 
 class PlayerctlSK(ScreenKey):
     state_interval = 0.5
+    config_fields = (
+        ConfigField(
+            "player", "Player", optional=True, help="Name for playerctl -p; empty means any player"
+        ),
+    )
     playerctl_command: str
 
     def __init__(self):

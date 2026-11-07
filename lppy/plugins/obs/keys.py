@@ -1,9 +1,11 @@
+from lppy.driver.action_resolvers import ConfigField
 from lppy.driver.action_resolvers import ScreenKey
 from lppy.plugins.obs.models import ObsConnection
 
 
 class SetScene(ScreenKey):
     state_interval = 0.5
+    config_fields = (ConfigField("scene", "Scene", help="OBS scene name"),)
 
     def __init__(self):
         super().__init__()

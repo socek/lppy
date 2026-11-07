@@ -1,10 +1,12 @@
 from lppy.driver.action_resolvers import CircleKnob
+from lppy.driver.action_resolvers import ConfigField
 from lppy.plugins.obs.models import ObsConnection
 
 
 class InputVolume(CircleKnob):
     CHANGE_VALUE = 3
     state_interval = 0.25
+    config_fields = (ConfigField("input_name", "Input", help="OBS audio input name"),)
 
     def __init__(self):
         super().__init__()

@@ -1,6 +1,7 @@
 from pulsectl import Pulse
 
 from lppy.driver.action_resolvers import CircleKnob
+from lppy.driver.action_resolvers import ConfigField
 
 pulse = Pulse("ldpy")
 
@@ -56,6 +57,14 @@ OFFLINE_CONFIGURATION = {
 
 class VolumeCK(CircleKnob):
     state_interval = 0.25
+    config_fields = (
+        ConfigField("sink_type", "Type", choices=tuple(sink_type_translator)),
+        ConfigField(
+            "sink_name",
+            "Name",
+            help="Sink, source or stream name; for the application type the application name",
+        ),
+    )
 
     def __init__(self):
         super().__init__()

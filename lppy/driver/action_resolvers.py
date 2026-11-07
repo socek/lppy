@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import datetime
 from datetime import timedelta
 from functools import cache
@@ -20,8 +21,23 @@ def get_font(size: int = 12):
     return ImageFont.truetype(FONT_PATH, size)
 
 
+@dataclass(frozen=True)
+class ConfigField:
+    """A setting of an action resolver, besides `name`, `plugin` and `type`.
+
+    The configuration editor (lppy.gui) builds its form from these.
+    """
+
+    key: str
+    label: str
+    choices: tuple[str, ...] | None = None
+    optional: bool = False
+    help: str = ""
+
+
 class ActionResolver:
     can_be_painted = False
+    config_fields: tuple[ConfigField, ...] = ()
 
     def __init__(self):
         self.page = None

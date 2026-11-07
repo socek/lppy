@@ -1,0 +1,766 @@
+"""GTK editor for the lppy configuration file (~/.config/ldpy.toml)."""
+
+import re
+import sys
+import tomllib
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw  # noqa: E402
+from gi.repository import Gdk  # noqa: E402
+from gi.repository import Gio  # noqa: E402
+from gi.repository import Gtk  # noqa: E402
+from gi.repository import Pango  # noqa: E402
+
+from lppy.gui.model import BUTTONS  # noqa: E402
+from lppy.gui.model import KEYS  # noqa: E402
+from lppy.gui.model import LEFT_KNOBS  # noqa: E402
+from lppy.gui.model import RESERVED_KEYS  # noqa: E402
+from lppy.gui.model import RIGHT_KNOBS  # noqa: E402
+from lppy.gui.model import SERVICE  # noqa: E402
+from lppy.gui.model import ConfigDocument  # noqa: E402
+from lppy.gui.model import discover_action_types  # noqa: E402
+from lppy.gui.model import reload_daemon  # noqa: E402
+from lppy.gui.model import slot_kind  # noqa: E402
+
+APP_ID = "com.github.socek.lppy.Config"
+SECRET_KEY = re.compile(r"secret|token|password", re.IGNORECASE)
+
+CSS = """
+.deck {
+  background: #161616;
+  border-radius: 28px;
+  padding: 22px;
+}
+button.slot {
+  background: #2c2c2c;
+  color: #f2f2f2;
+  border-radius: 12px;
+  padding: 4px;
+  box-shadow: none;
+  border: 1px solid #3a3a3a;
+}
+button.slot:hover { background: #363636; }
+button.slot.key { min-width: 96px; min-height: 96px; }
+button.slot.knob { min-width: 76px; min-height: 76px; border-radius: 999px; }
+button.slot.button { min-width: 64px; min-height: 64px; border-radius: 999px; }
+button.slot.empty {
+  background: #1d1d1d;
+  color: alpha(#f2f2f2, 0.35);
+  border: 1px dashed alpha(#f2f2f2, 0.18);
+}
+button.slot.selected {
+  border: 2px solid @accent_bg_color;
+  box-shadow: 0 0 0 3px alpha(@accent_bg_color, 0.35);
+}
+.slot-title { font-weight: bold; font-size: 0.85em; }
+.slot-subtitle { font-size: 0.68em; opacity: 0.6; }
+.slot-id { font-size: 0.62em; opacity: 0.45; }
+.slot-small { font-size: 0.62em; }
+.name-view { padding: 8px; border-radius: 8px; }
+"""
+
+
+def humanize_slot(slot: str) -> str:
+    match = re.fullmatch(r"([a-z]+)(\d*)", slot)
+    if not match:
+        return slot
+    word, number = match.groups()
+    return f"{word.title()} {number}".strip()
+
+
+class SlotButton(Gtk.Button):
+    def __init__(self, slot: str, on_select):
+        super().__init__()
+        self.slot = slot
+        self.kind = slot_kind(slot)
+        self.add_css_class("slot")
+        self.add_css_class(self.kind)
+        self.connect("clicked", lambda *_: on_select(slot))
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
+        self.title = Gtk.Label(justify=Gtk.Justification.CENTER, wrap=True, max_width_chars=10)
+        self.title.add_css_class("slot-title")
+        if self.kind == "button":
+            # Round buttons are small: two short lines, the rest is in the tooltip.
+            self.title.set_max_width_chars(7)
+            self.title.set_lines(2)
+            self.title.set_ellipsize(Pango.EllipsizeMode.END)
+            self.title.add_css_class("slot-small")
+        self.subtitle = Gtk.Label(justify=Gtk.Justification.CENTER, wrap=True, max_width_chars=12)
+        self.subtitle.add_css_class("slot-subtitle")
+        box.append(self.title)
+        box.append(self.subtitle)
+        if self.kind != "button":
+            slot_id = Gtk.Label(label=self.slot)
+            slot_id.add_css_class("slot-id")
+            box.append(slot_id)
+        self.set_child(box)
+
+    def show(self, resolver, selected: bool):
+        if resolver is None:
+            self.add_css_class("empty")
+            self.title.set_label("+")
+            self.subtitle.set_label("" if self.kind == "button" else "empty")
+            self.set_tooltip_text(f"{self.slot}: no action")
+        else:
+            self.remove_css_class("empty")
+            name = str(resolver.get("name", ""))
+            plugin_type = f"{resolver.get('plugin', '?')} / {resolver.get('type', '?')}"
+            if self.kind == "button":
+                self.title.set_label(name or "•")
+                self.subtitle.set_label("")
+            else:
+                self.title.set_label(name or "(no name)")
+                self.subtitle.set_label(plugin_type)
+            self.set_tooltip_text(f"{self.slot}: {name.replace(chr(10), ' ')}\n{plugin_type}")
+        if selected:
+            self.add_css_class("selected")
+        else:
+            self.remove_css_class("selected")
+
+
+class ConfigWindow(Adw.ApplicationWindow):
+    def __init__(self, app, document: ConfigDocument, action_types, plugin_errors):
+        super().__init__(application=app, title="lppy configuration")
+        self.set_default_size(1180, 720)
+        self.document = document
+        self.action_types = action_types
+        self.config_name = (document.config_names() or ["main"])[0]
+        self.page_name = None
+        self.selected_slot = "key1"
+        self.slot_buttons: dict[str, SlotButton] = {}
+        self._closing_confirmed = False
+
+        self.toasts = Adw.ToastOverlay()
+        toolbar_view = Adw.ToolbarView()
+        self.toasts.set_child(toolbar_view)
+        self.set_content(self.toasts)
+
+        self.stack = Adw.ViewStack()
+        header = Adw.HeaderBar()
+        switcher = Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE)
+        header.set_title_widget(switcher)
+
+        self.save_button = Gtk.Button(label="Save")
+        self.save_button.add_css_class("suggested-action")
+        self.save_button.set_tooltip_text("Save the configuration file (Ctrl+S)")
+        self.save_button.connect("clicked", lambda *_: self.save())
+        restart_button = Gtk.Button(icon_name="view-refresh-symbolic")
+        restart_button.set_tooltip_text(f"Save and restart {SERVICE} to use the new configuration")
+        restart_button.connect("clicked", lambda *_: self.save(restart=True))
+        header.pack_end(self.save_button)
+        header.pack_end(restart_button)
+        toolbar_view.add_top_bar(header)
+        toolbar_view.set_content(self.stack)
+
+        self.stack.add_titled_with_icon(self._build_layout_page(), "layout", "Layout", "view-grid-symbolic")
+        self.settings_page = Adw.PreferencesPage()
+        self.stack.add_titled_with_icon(
+            self.settings_page, "settings", "Settings", "preferences-system-symbolic"
+        )
+
+        save_action = Gio.SimpleAction.new("save", None)
+        save_action.connect("activate", lambda *_: self.save())
+        self.add_action(save_action)
+        app.set_accels_for_action("win.save", ["<Control>s"])
+        self.connect("close-request", self._on_close_request)
+
+        self.refresh_all()
+        for error in plugin_errors:
+            self.toast(f"Plugin not loaded: {error}", timeout=0)
+
+    # helpers
+
+    def toast(self, text: str, timeout: int = 3):
+        toast = Adw.Toast(title=text, timeout=timeout)
+        self.toasts.add_toast(toast)
+
+    def changed(self):
+        self.save_button.set_sensitive(self.document.dirty)
+        self.set_title(("• " if self.document.dirty else "") + "lppy configuration")
+
+    def refresh_all(self):
+        self._refresh_config_dropdown()
+        self._refresh_page_dropdown()
+        self.refresh_deck()
+        self.refresh_editor()
+        self.refresh_settings()
+        self.changed()
+
+    # layout page
+
+    def _build_layout_page(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+
+        bar = Gtk.Box(spacing=8, margin_top=12, margin_bottom=6, margin_start=18, margin_end=18)
+        bar.append(Gtk.Label(label="Configuration"))
+        self.config_dropdown = Gtk.DropDown.new_from_strings([])
+        self.config_dropdown.connect("notify::selected", self._on_config_selected)
+        bar.append(self.config_dropdown)
+        add_config = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Add configuration")
+        add_config.connect("clicked", self._on_add_config)
+        bar.append(add_config)
+
+        bar.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL, margin_start=8, margin_end=8))
+        bar.append(Gtk.Label(label="Page"))
+        self.page_dropdown = Gtk.DropDown.new_from_strings([])
+        self.page_dropdown.connect("notify::selected", self._on_page_selected)
+        bar.append(self.page_dropdown)
+        add_page = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Add page")
+        add_page.connect("clicked", self._on_add_page)
+        bar.append(add_page)
+        self.remove_page_button = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Remove page")
+        self.remove_page_button.connect("clicked", self._on_remove_page)
+        bar.append(self.remove_page_button)
+        outer.append(bar)
+
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, vexpand=True)
+        paned.set_shrink_start_child(False)
+        paned.set_shrink_end_child(False)
+        paned.set_resize_end_child(False)
+
+        deck_holder = Gtk.ScrolledWindow(hexpand=True)
+        deck_center = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER, margin_top=12,
+                              margin_bottom=12, margin_start=12, margin_end=12)
+        deck_center.append(self._build_deck())
+        deck_holder.set_child(deck_center)
+        paned.set_start_child(deck_holder)
+
+        self.editor_scroll = Gtk.ScrolledWindow(width_request=380)
+        paned.set_end_child(self.editor_scroll)
+        outer.append(paned)
+        return outer
+
+    def _build_deck(self):
+        deck = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22)
+        deck.add_css_class("deck")
+        grid = Gtk.Grid(column_spacing=12, row_spacing=12)
+
+        def add(slot, column, row):
+            button = SlotButton(slot, self.select_slot)
+            self.slot_buttons[slot] = button
+            grid.attach(button, column, row, 1, 1)
+
+        for row, slot in enumerate(LEFT_KNOBS):
+            add(slot, 0, row)
+        for index, slot in enumerate(KEYS):
+            add(slot, 1 + index % 4, index // 4)
+        for row, slot in enumerate(RIGHT_KNOBS):
+            add(slot, 5, row)
+        for row in range(3):
+            grid.get_child_at(0, row).set_margin_end(10)
+            grid.get_child_at(5, row).set_margin_start(10)
+        deck.append(grid)
+
+        buttons = Gtk.Box(spacing=18, halign=Gtk.Align.CENTER)
+        for slot in BUTTONS:
+            button = SlotButton(slot, self.select_slot)
+            self.slot_buttons[slot] = button
+            buttons.append(button)
+        deck.append(buttons)
+        return deck
+
+    def _refresh_config_dropdown(self):
+        names = self.document.config_names() or [self.config_name]
+        self._updating = True
+        self.config_dropdown.set_model(Gtk.StringList.new(names))
+        self.config_dropdown.set_selected(names.index(self.config_name) if self.config_name in names else 0)
+        self._updating = False
+
+    def _refresh_page_dropdown(self):
+        pages = self.document.page_names(self.config_name)
+        if not pages:
+            pages = [self.document.add_page(self.config_name)]
+        if self.page_name not in pages:
+            self.page_name = pages[0]
+        self._updating = True
+        self.page_dropdown.set_model(Gtk.StringList.new(pages))
+        self.page_dropdown.set_selected(pages.index(self.page_name))
+        self._updating = False
+        self.remove_page_button.set_sensitive(len(pages) > 1)
+
+    def _on_config_selected(self, dropdown, _):
+        if getattr(self, "_updating", False):
+            return
+        item = dropdown.get_selected_item()
+        if item:
+            self.config_name = item.get_string()
+            self.page_name = None
+            self.refresh_all()
+
+    def _on_page_selected(self, dropdown, _):
+        if getattr(self, "_updating", False):
+            return
+        item = dropdown.get_selected_item()
+        if item:
+            self.page_name = item.get_string()
+            self.refresh_deck()
+            self.refresh_editor()
+
+    def _on_add_page(self, *_):
+        self.page_name = self.document.add_page(self.config_name)
+        self._refresh_page_dropdown()
+        self.refresh_deck()
+        self.refresh_editor()
+        self.changed()
+        self.toast(f"Page {self.page_name} added. Bind a page / choose button to open it.")
+
+    def _on_remove_page(self, *_):
+        page = self.page_name
+        dialog = Adw.AlertDialog(
+            heading=f"Remove page {page}?",
+            body="All keys, knobs and buttons on this page will be removed.",
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("remove", "Remove")
+        dialog.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def on_response(_dialog, response):
+            if response == "remove":
+                self.document.remove_page(self.config_name, page)
+                self.page_name = None
+                self.refresh_all()
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
+    def _on_add_config(self, *_):
+        dialog = Adw.AlertDialog(heading="New configuration", body="Name of the configuration:")
+        entry = Gtk.Entry(placeholder_text="e.g. streaming")
+        dialog.set_extra_child(entry)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("add", "Add")
+        dialog.set_response_appearance("add", Adw.ResponseAppearance.SUGGESTED)
+
+        def on_response(_dialog, response):
+            name = entry.get_text().strip()
+            if response != "add" or not name:
+                return
+            if name in self.document.config_names():
+                self.toast(f"Configuration {name} already exists")
+                return
+            self.document.add_config(name)
+            self.config_name = name
+            self.page_name = None
+            self.refresh_all()
+            self.toast(f"Configuration {name} added. Assign it to a device in Settings.")
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
+    def select_slot(self, slot: str):
+        self.selected_slot = slot
+        self.refresh_deck()
+        self.refresh_editor()
+
+    def current_resolver(self):
+        return self.document.resolver(self.config_name, self.page_name, self.selected_slot)
+
+    def refresh_deck(self):
+        for slot, button in self.slot_buttons.items():
+            resolver = self.document.resolver(self.config_name, self.page_name, slot)
+            button.show(resolver, slot == self.selected_slot)
+
+    def refresh_slot(self, slot: str):
+        resolver = self.document.resolver(self.config_name, self.page_name, slot)
+        self.slot_buttons[slot].show(resolver, slot == self.selected_slot)
+
+    # editor panel
+
+    def refresh_editor(self):
+        slot = self.selected_slot
+        kind = slot_kind(slot)
+        resolver = self.current_resolver()
+        page = Adw.PreferencesPage()
+
+        compatible = [action_type for action_type in self.action_types if action_type.kind == kind]
+        labels = ["None"] + [action_type.label for action_type in compatible]
+        selected = 0
+        unknown = None
+        if resolver is not None:
+            current = f"{resolver.get('plugin')} / {resolver.get('type')}"
+            if current in labels:
+                selected = labels.index(current)
+            else:
+                unknown = current
+                labels.append(f"{current} (not available)")
+                selected = len(labels) - 1
+
+        kind_text = {"key": "touch screen key", "knob": "knob with screen area", "button": "round button"}
+        action_group = Adw.PreferencesGroup(
+            title=f"{humanize_slot(slot)} · page {self.page_name}", description=kind_text[kind]
+        )
+        action_row = Adw.ComboRow(title="Action", model=Gtk.StringList.new(labels))
+        action_row.set_selected(selected)
+
+        def on_action(row, _):
+            index = row.get_selected()
+            if index == 0:
+                self.document.clear_slot(self.config_name, self.page_name, slot)
+            elif index <= len(compatible):
+                self.document.set_action(self.config_name, self.page_name, slot, compatible[index - 1])
+            else:
+                return  # the unavailable action stays as it is
+            self.refresh_slot(slot)
+            self.refresh_editor()
+            self.changed()
+
+        action_row.connect("notify::selected", on_action)
+        action_group.add(action_row)
+        page.add(action_group)
+
+        if resolver is None:
+            hint = Adw.PreferencesGroup(description="Choose an action to bind it to this control.")
+            page.add(hint)
+            self.editor_scroll.set_child(page)
+            return
+
+        name_group = Adw.PreferencesGroup(
+            title="Label", description="Shown on the device. Enter starts a new line."
+        )
+        name_view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False, height_request=64)
+        name_view.add_css_class("name-view")
+        name_view.add_css_class("card")
+        name_view.get_buffer().set_text(str(resolver.get("name", "")))
+
+        def on_name(buffer):
+            text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False)
+            self.document.set_value(resolver, "name", text)
+            self.refresh_slot(slot)
+            self.changed()
+
+        name_view.get_buffer().connect("changed", on_name)
+        name_group.add(name_view)
+        page.add(name_group)
+
+        action_type = next(
+            (t for t in compatible if (t.plugin, t.type) == (resolver.get("plugin"), resolver.get("type"))),
+            None,
+        )
+        fields = action_type.fields if action_type else ()
+        if fields:
+            settings_group = Adw.PreferencesGroup(title="Settings")
+            for field in fields:
+                settings_group.add(self._field_row(resolver, field))
+            page.add(settings_group)
+
+        known = set(RESERVED_KEYS) | {field.key for field in fields}
+        extra = [key for key in resolver if key not in known]
+        if extra:
+            extra_group = Adw.PreferencesGroup(
+                title="Other values",
+                description="Values in the file that this action does not declare."
+                if not unknown
+                else f"The plugin of {unknown} is not available, so its settings are shown as stored.",
+            )
+            for key in extra:
+                extra_group.add(self._value_row(resolver, key, key))
+            page.add(extra_group)
+
+        remove_group = Adw.PreferencesGroup()
+        remove = Gtk.Button(label="Remove action", halign=Gtk.Align.START)
+        remove.add_css_class("destructive-action")
+
+        def on_remove(*_):
+            self.document.clear_slot(self.config_name, self.page_name, slot)
+            self.refresh_slot(slot)
+            self.refresh_editor()
+            self.changed()
+
+        remove.connect("clicked", on_remove)
+        remove_group.add(remove)
+        page.add(remove_group)
+        self.editor_scroll.set_child(page)
+
+    def _field_row(self, table, field):
+        if field.choices:
+            choices = list(field.choices)
+            current = table.get(field.key)
+            if current is not None and current not in choices:
+                choices.append(str(current))
+            row = Adw.ComboRow(title=field.label, model=Gtk.StringList.new(choices))
+            if current in choices:
+                row.set_selected(choices.index(current))
+            if field.help:
+                row.set_subtitle(field.help)
+
+            def on_choice(combo, _):
+                self.document.set_value(table, field.key, choices[combo.get_selected()])
+                self.changed()
+
+            row.connect("notify::selected", on_choice)
+            return row
+
+        row = Adw.EntryRow(title=field.label + (" (optional)" if field.optional else ""))
+        row.set_text(str(table.get(field.key, "")))
+        if field.help:
+            row.set_tooltip_text(field.help)
+
+        def on_text(entry):
+            self.document.set_value(table, field.key, entry.get_text(), remove_if_empty=field.optional)
+            self.changed()
+
+        row.connect("changed", on_text)
+        return row
+
+    def _value_row(self, table, key, title, on_change=None):
+        """An editing row for a scalar value, matching its type."""
+        value = table[key]
+
+        def done():
+            self.changed()
+            if on_change:
+                on_change()
+
+        if isinstance(value, bool):
+            row = Adw.SwitchRow(title=title, active=bool(value))
+
+            def on_switch(switch, _):
+                self.document.set_value(table, key, switch.get_active())
+                done()
+
+            row.connect("notify::active", on_switch)
+            return row
+        if isinstance(value, int):
+            low, high = (0, 65535) if key == "port" else (-1_000_000, 1_000_000)
+            row = Adw.SpinRow.new_with_range(low, high, 1)
+            row.set_title(title)
+            row.set_value(int(value))
+
+            def on_spin(spin, _):
+                self.document.set_value(table, key, int(spin.get_value()))
+                done()
+
+            row.connect("notify::value", on_spin)
+            return row
+        if isinstance(value, str):
+            row = Adw.PasswordEntryRow(title=title) if SECRET_KEY.search(key) else Adw.EntryRow(title=title)
+            row.set_text(value)
+
+            def on_text(entry):
+                self.document.set_value(table, key, entry.get_text())
+                done()
+
+            row.connect("changed", on_text)
+            return row
+        return Adw.ActionRow(title=title, subtitle=f"{short_repr(value)} (edit in the file)")
+
+    # settings page
+
+    def refresh_settings(self):
+        page = self.settings_page
+        for group in list(getattr(self, "_settings_groups", [])):
+            page.remove(group)
+        self._settings_groups = []
+
+        def add_group(group):
+            page.add(group)
+            self._settings_groups.append(group)
+
+        add_group(self._devices_group())
+        add_group(self._config_group())
+        plugin_settings = self.document.doc.get("plugins", {})
+        for title, table in iter_tables(plugin_settings, "Plugin"):
+            group = Adw.PreferencesGroup(title=title)
+            for key, value in table.items():
+                if isinstance(value, dict):
+                    continue
+                group.add(self._value_row(table, key, key))
+            add_group(group)
+
+    def _devices_group(self):
+        group = Adw.PreferencesGroup(
+            title="Devices", description="Serial port of each Loupedeck and the configuration it uses."
+        )
+        add = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Add device", valign=Gtk.Align.CENTER)
+        add.add_css_class("flat")
+
+        def on_add(*_):
+            self.document.add_device()
+            self.refresh_settings()
+            self.changed()
+
+        add.connect("clicked", on_add)
+        group.set_header_suffix(add)
+
+        names = self.document.config_names() or ["main"]
+        for index, device in enumerate(self.document.devices()):
+            expander = Adw.ExpanderRow(title=str(device.get("url", "")), subtitle=str(device.get("config", "")))
+            url_row = Adw.EntryRow(title="Serial port")
+            url_row.set_text(str(device.get("url", "")))
+
+            def on_url(entry, device=device, expander=expander):
+                self.document.set_value(device, "url", entry.get_text())
+                expander.set_title(entry.get_text())
+                self.changed()
+
+            url_row.connect("changed", on_url)
+            expander.add_row(url_row)
+
+            choices = list(names)
+            if device.get("config") not in choices:
+                choices.append(str(device.get("config", "")))
+            config_row = Adw.ComboRow(title="Configuration", model=Gtk.StringList.new(choices))
+            config_row.set_selected(choices.index(str(device.get("config", ""))))
+
+            def on_config(combo, _, device=device, expander=expander, choices=choices):
+                value = choices[combo.get_selected()]
+                self.document.set_value(device, "config", value)
+                expander.set_subtitle(value)
+                self.changed()
+
+            config_row.connect("notify::selected", on_config)
+            expander.add_row(config_row)
+
+            remove_row = Adw.ActionRow(title="Remove this device")
+            remove = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER)
+            remove.add_css_class("destructive-action")
+
+            def on_remove(*_, index=index):
+                self.document.remove_device(index)
+                self.refresh_settings()
+                self.changed()
+
+            remove.connect("clicked", on_remove)
+            remove_row.add_suffix(remove)
+            expander.add_row(remove_row)
+            group.add(expander)
+        return group
+
+    def _config_group(self):
+        config = self.document.config(self.config_name)
+        group = Adw.PreferencesGroup(title=f"Configuration “{self.config_name}”")
+
+        brightness = Adw.SpinRow.new_with_range(0, 10, 1)
+        brightness.set_title("Brightness")
+        brightness.set_subtitle("Screen and button brightness, 0–10")
+        brightness.set_value(int(config.get("brightness", 10)))
+
+        def on_brightness(spin, _):
+            self.document.set_value(config, "brightness", int(spin.get_value()))
+            self.changed()
+
+        brightness.connect("notify::value", on_brightness)
+        group.add(brightness)
+
+        partial = Adw.SwitchRow(
+            title="Partial repaint",
+            subtitle="Send only changed screen areas. Turn off if keys stop updating.",
+            active=bool(config.get("partial_repaint", True)),
+        )
+
+        def on_partial(switch, _):
+            if switch.get_active():
+                self.document.set_value(config, "partial_repaint", None, remove_if_empty=True)
+            else:
+                self.document.set_value(config, "partial_repaint", False)
+            self.changed()
+
+        partial.connect("notify::active", on_partial)
+        group.add(partial)
+        return group
+
+    # saving
+
+    def save(self, restart: bool = False) -> bool:
+        try:
+            self.document.save()
+        except (OSError, tomllib.TOMLDecodeError) as error:
+            self.toast(f"Not saved: {error}", timeout=0)
+            return False
+        self.changed()
+        if not restart:
+            self.toast(f"Saved {self.document.path}")
+            return True
+        error = reload_daemon()
+        if error:
+            self.toast(f"Saved, but {SERVICE} did not restart: {error}", timeout=0)
+        else:
+            self.toast(f"Saved and restarted {SERVICE}")
+        return True
+
+    def _on_close_request(self, *_):
+        if not self.document.dirty or self._closing_confirmed:
+            return False
+        dialog = Adw.AlertDialog(heading="Save changes?", body="The configuration has unsaved changes.")
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("discard", "Discard")
+        dialog.add_response("save", "Save")
+        dialog.set_response_appearance("discard", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+
+        def on_response(_dialog, response):
+            if response == "discard" or (response == "save" and self.save()):
+                self._closing_confirmed = True
+                self.close()
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+        return True
+
+
+def iter_tables(table, prefix, path=()):
+    """Yield (title, table) for every table holding scalar values, depth first."""
+    for key, value in table.items():
+        if isinstance(value, dict):
+            sub_path = path + (key,)
+            if any(not isinstance(item, dict) for item in value.values()):
+                yield f"{prefix} “{'.'.join(sub_path)}”", value
+            yield from iter_tables(value, prefix, sub_path)
+
+
+def short_repr(value) -> str:
+    text = str(value)
+    return text if len(text) < 40 else text[:37] + "..."
+
+
+class ConfigApplication(Adw.Application):
+    def __init__(self, path: str | None = None):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.path = path
+
+    def do_activate(self):
+        window = self.get_active_window()
+        if window:
+            window.present()
+            return
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        document = ConfigDocument(self.path) if self.path else ConfigDocument()
+        try:
+            document.load()
+        except Exception as error:
+            dialog = Adw.AlertDialog(heading="Cannot read the configuration", body=str(error))
+            dialog.add_response("close", "Close")
+            dialog.connect("response", lambda *_: self.quit())
+            window = Adw.ApplicationWindow(application=self)
+            window.present()
+            dialog.present(window)
+            return
+        action_types, errors = discover_action_types()
+        ConfigWindow(self, document, action_types, errors).present()
+
+
+def main():
+    import builtins
+
+    if not hasattr(builtins, "ic"):  # plugins print debug output with icecream's ic
+        try:
+            from icecream import ic
+
+            builtins.ic = ic
+        except ImportError:
+            builtins.ic = print
+    # Usage: python -m lppy.gui [path to ldpy.toml]
+    path = sys.argv[1] if len(sys.argv) > 1 else None
+    return ConfigApplication(path).run(sys.argv[:1])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
