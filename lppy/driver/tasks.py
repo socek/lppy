@@ -33,7 +33,7 @@ async def communicate(device: LPDevice):
             break
         try:
             assert result[0] == 130
-        except AssertError:
+        except AssertionError:
             ic(result[0])
             raise
         payloud_length = result[1] - 1
