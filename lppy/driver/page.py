@@ -33,4 +33,7 @@ class Page:
             return
 
         action_function = getattr(resolver, action)
-        return await action_function(*payload)
+        result = await action_function(*payload)
+        if hasattr(resolver, "invalidate_state"):
+            resolver.invalidate_state()  # show the effect of the action without waiting
+        return result

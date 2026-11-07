@@ -63,11 +63,10 @@ class LPDevice:
             Commands.TOUCH_END: self.handle_touch_end,
             Commands.FRAMEBUFF: self._ignore_command,  # TODO: make response command validator
         }
-        self.screen_buffers = {
-            0: self._new_image(),
-            1: self._new_image(),
-        }
-        self.current_buffer = 0
+        self.screen = self._new_image()
+        self._painted_page: str | None = None
+        self._index_by_name = {name: index for index, name in self.button_indexes.items()}
+        self.partial_repaint = True
         self.pages = {}
         self.current_page = "1"
         self.url: str | None = None
@@ -77,6 +76,7 @@ class LPDevice:
         self.application = application
         self.configuration = configuration
         self.conn_configuration = {**self.configuration.get("connection", {})}
+        self.partial_repaint = self.configuration.get("partial_repaint", True)
         for key, page_config in self.configuration["pages"].items():
             page = Page()
             page.setUp(self, page_config)
@@ -89,30 +89,37 @@ class LPDevice:
         return Image.new(DISPLAY_IMAGE_MODE, (self.width, self.height), "black")
 
     async def repaint_buffer(self):
-        old_buffer = self.screen_buffers[self.current_buffer]
-        self.current_buffer = (self.current_buffer + 1) % 2
-        for resolver in self.pages[self.current_page].get_all_graphic_resolvers():
+        page = self.pages[self.current_page]
+        full_repaint = self.current_page != self._painted_page
+        if full_repaint:
+            # Another page was on the screen: start from black and paint every resolver.
+            self._painted_page = self.current_page
+            self.screen = self._new_image()
+            for resolver in page.get_all_graphic_resolvers():
+                resolver.invalidate_image()
+
+        changed_boxes = []
+        for resolver in page.get_all_graphic_resolvers():
             image, box = resolver.draw_image()
             if image:
-                self.screen_buffers[self.current_buffer].paste(image, box)
-            else:
-                self.screen_buffers[self.current_buffer].paste(old_buffer.crop(box), box)
+                self.screen.paste(image, box)
+                changed_boxes.append(box)
 
-        if (
-            self.screen_buffers[self.current_buffer]
-            == self.screen_buffers[(self.current_buffer + 1) % 2]
-        ):
-            return  # do not repaint the same image
+        if full_repaint or (changed_boxes and not self.partial_repaint):
+            await self.paint_image(self.screen)
+            return
+        for left, top, right, bottom in changed_boxes:
+            await self.paint_image(self.screen.crop((left, top, right, bottom)), left, top)
 
-        await self.paint_image(self.screen_buffers[self.current_buffer])
-
-    async def paint_image(self, image):
+    async def paint_image(self, image, x: int = 0, y: int = 0):
+        """Send `image` to the screen with its top left corner at (x, y)."""
+        width, height = image.size
         imageBuff = image.convert(self.display_mode).tobytes()
-        pixelCount = self.width * self.height * 2
+        pixelCount = width * height * 2
         if len(imageBuff) != pixelCount:
             raise RuntimeError(f"Expected buffer length of {pixelCount}, got {len(imageBuff)}!")
 
-        header = pack("!H", 0) + pack("!H", 0) + pack("!H", self.width) + pack("!H", self.height)
+        header = pack("!HHHH", x, y, width, height)
         await self.write_command(
             Commands.FRAMEBUFF, bytearray(self.display_id + header + imageBuff)
         )
@@ -243,7 +250,7 @@ class LPDevice:
             await self.write_command(Commands.SET_COLOR, payload)
 
     def get_index(self, name):
-        return {v: k for k, v in self.button_indexes.items()}[name]
+        return self._index_by_name[name]
 
 
 class LoupeDeckLive(LPDevice):

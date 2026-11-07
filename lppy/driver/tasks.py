@@ -1,6 +1,7 @@
 from asyncio import sleep
 from asyncio import wait_for
 from struct import pack
+from time import monotonic
 
 from serial.serialutil import SerialException
 
@@ -17,6 +18,15 @@ async def repaint_task(device: LPDevice):
         except SerialException:
             device.state = False
             break
+
+
+async def state_task(device: LPDevice):
+    """Fetch external state for the resolvers on the current page, separately from painting."""
+    while device.state:
+        now = monotonic()
+        for resolver in device.pages[device.current_page].get_all_graphic_resolvers():
+            await resolver.refresh_state(now)
+        await sleep(0.05)
 
 
 async def communicate(device: LPDevice):
@@ -37,7 +47,9 @@ async def communicate(device: LPDevice):
             ic(result[0])
             raise
         payloud_length = result[1] - 1
-        payload = await wait_for(device.reader.read(payloud_length), timeout=device.timeout)
+        payload = await wait_for(
+            device.reader.readexactly(payloud_length), timeout=device.timeout
+        )
         await device.handle_command(payload)
     try:
         await device.paint_image(device._new_image())

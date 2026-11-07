@@ -1,3 +1,4 @@
+from time import monotonic
 from typing import Optional
 
 from obswebsocket import obsws
@@ -10,10 +11,15 @@ from lppy.plugins.obs.converter import log_db_to_def
 from lppy.plugins.obs.converter import log_def_to_db
 
 
+# How long to wait before trying to connect again after OBS did not answer.
+RECONNECT_DELAY = 5.0
+
+
 class ObsConnectionCls:
     def __init__(self, app):
         self.is_connected = False
         self._connection = None
+        self._next_connect_attempt = 0.0
         self.app = app
 
     @property
@@ -22,6 +28,8 @@ class ObsConnectionCls:
 
     def connect(self):
         if not self.is_connected:
+            if monotonic() < self._next_connect_attempt:
+                return None
             hostname = self.conf.get("host", "localhost")
             port = self.conf.get("port", 4455)
             secret = self.conf.get("secret", "")
@@ -29,6 +37,7 @@ class ObsConnectionCls:
             try:
                 self._connection.connect()
             except ConnectionFailure:
+                self._next_connect_attempt = monotonic() + RECONNECT_DELAY
                 return
             self.is_connected = True
         return self._connection
@@ -40,18 +49,15 @@ class ObsConnectionCls:
     def _call(self, *args, **kwargs):
         conn = self.connect()
         if conn:
-            return conn.call(*args, **kwargs)
-
-    def validate_connection(self):
-        conn = self.connect()
-        if conn:
             try:
-                conn.call(requests.GetVersion())
+                return conn.call(*args, **kwargs)
             except WebSocketConnectionClosedException:
                 self.reset_connection()
-                return False
-            return True
-        return False
+                return None
+
+    def validate_connection(self):
+        """Whether OBS is connected. A lost connection shows up as a failed `_call`."""
+        return self.connect() is not None
 
     def set_scene(self, name):
         return self._call(requests.SetCurrentProgramScene(sceneName=name))

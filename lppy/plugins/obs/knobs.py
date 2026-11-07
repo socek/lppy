@@ -4,6 +4,11 @@ from lppy.plugins.obs.models import ObsConnection
 
 class InputVolume(CircleKnob):
     CHANGE_VALUE = 3
+    state_interval = 0.25
+
+    def __init__(self):
+        super().__init__()
+        self._paint_configuration = self._offline_configuration()
 
     @property
     def input_name(self):
@@ -11,8 +16,9 @@ class InputVolume(CircleKnob):
         return self.configuration["input_name"]
 
 
-    def get_paint_configuration(self):
-        conf = {
+    @staticmethod
+    def _offline_configuration():
+        return {
             "draw_circle": False,
             "percentage": "(off)",
             "first_circle": 0,
@@ -20,6 +26,15 @@ class InputVolume(CircleKnob):
             "background": "black",
             "backbox_color": "#4444",
         }
+
+    async def update_state(self):
+        self._paint_configuration = self._read_paint_configuration()
+
+    def get_paint_configuration(self):
+        return self._paint_configuration
+
+    def _read_paint_configuration(self):
+        conf = self._offline_configuration()
         if not ObsConnection.validate_connection():
             return conf
         volume = ObsConnection.get_input_volume(self.input_name)

@@ -19,6 +19,7 @@ from lppy.driver.devices import LoupeDeckLive
 from lppy.driver.plugin import LDPlugin
 from lppy.driver.tasks import communicate
 from lppy.driver.tasks import repaint_task
+from lppy.driver.tasks import state_task
 
 
 class Application:
@@ -42,6 +43,7 @@ class Application:
 
     def get_all_tasks(self, devices):
         for device in devices:
+            yield state_task(device)
             yield repaint_task(device)
             yield communicate(device)
 
@@ -54,6 +56,7 @@ class Application:
             if await device.connect():
                 print(f"Device {device.url} connected")
                 await device.send_configuration()
+                yield state_task(device)
                 yield repaint_task(device)
                 yield communicate(device)
 

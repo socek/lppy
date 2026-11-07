@@ -1,5 +1,7 @@
 from datetime import datetime
 from datetime import timedelta
+from functools import cache
+from traceback import print_exc
 
 from PIL import Image
 from PIL import ImageDraw
@@ -7,8 +9,15 @@ from PIL import ImageFont
 
 from lppy.driver.consts import DISPLAY_IMAGE_MODE
 
+FONT_PATH = "/usr/share/fonts/TTF/Consolas-Regular.ttf"
+
 
 class NothingToPaint(Exception): pass
+
+
+@cache
+def get_font(size: int = 12):
+    return ImageFont.truetype(FONT_PATH, size)
 
 
 class ActionResolver:
@@ -48,8 +57,7 @@ class Button(ActionResolver):
     def get_index(self):
         assert self.page
         assert self.page.device
-        inv_map = {v: k for k, v in self.page.device.button_indexes.items()}
-        return inv_map[self.name]
+        return self.page.device.get_index(self.name)
 
     async def press(self):
         ic("press", self.name)
@@ -59,21 +67,53 @@ class Button(ActionResolver):
 
 
 class GraphicActionResolver(ActionResolver):
+    """Resolver drawn on the screen.
+
+    `get_paint_configuration` runs on every frame (every 0.1 s), so it must be cheap and must
+    not wait on external programs or services. A resolver that shows external state (volume,
+    player status, ...) sets `state_interval` and fetches that state in `update_state`; the
+    device's state task calls it at most once per `state_interval` seconds and right after
+    any action on the resolver.
+    """
+
     can_be_painted = True
+    state_interval: float | None = None
 
     def __init__(self):
         super().__init__()
         self._old_configuration = None
+        self._next_state_update = 0.0
 
     def get_paint_configuration(self):
         return {
             "background": "black",
         }
 
-    def paint_image(self, image: Image) -> Image:
+    async def update_state(self):
+        pass
+
+    async def refresh_state(self, now: float):
+        if self.state_interval is None or now < self._next_state_update:
+            return
+        self._next_state_update = now + self.state_interval
+        try:
+            await self.update_state()
+        except Exception:
+            print(f"[{self.name}: state update failed]")
+            print_exc()
+
+    def invalidate_state(self):
+        """Fetch the state again on the next state task tick."""
+        self._next_state_update = 0.0
+
+    def invalidate_image(self):
+        """Paint the resolver again on the next frame, even if its configuration is the same."""
+        self._old_configuration = None
+
+    def paint_image(self, image: Image, conf: dict):
         assert self.configuration
         draw = ImageDraw.Draw(image)
-        font = ImageFont.truetype("/usr/share/fonts/TTF/Consolas-Regular.ttf", 12)
+        font = get_font()
 
         x, y, display_width, display_height = self._get_display_box()
         _, _, text_width, text_height = draw.textbbox(
@@ -105,7 +145,7 @@ class GraphicActionResolver(ActionResolver):
             return None, (x, y, x + width, y + height)
 
         image = Image.new(DISPLAY_IMAGE_MODE, (width, height), color=conf["background"])
-        self.paint_image(image)
+        self.paint_image(image, conf)
         self._old_configuration = conf
         return image, (x, y, x + width, y + height)
 
@@ -131,11 +171,10 @@ class CircleKnob(Knob):
             "background": "black",
         }
 
-    def paint_image(self, image: Image) -> Image:
+    def paint_image(self, image: Image, conf: dict):
         assert self.configuration
-        conf = self.get_paint_configuration()
         draw = ImageDraw.Draw(image)
-        font = ImageFont.truetype("/usr/share/fonts/TTF/Consolas-Regular.ttf", 12)
+        font = get_font()
         x, y, width, height = self._get_display_box()
         margin = 10
         stroke_width = int(width / 2) - margin

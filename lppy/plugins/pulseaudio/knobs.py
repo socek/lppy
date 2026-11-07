@@ -44,13 +44,35 @@ sink_type_translator = {
 }
 
 
+OFFLINE_CONFIGURATION = {
+    "draw_circle": False,
+    "percentage": "(off)",
+    "first_circle": 0,
+    "second_circle": 0,
+    "background": "black",
+    "backbox_color": "#4444",
+}
+
+
 class VolumeCK(CircleKnob):
+    state_interval = 0.25
+
+    def __init__(self):
+        super().__init__()
+        self._paint_configuration = OFFLINE_CONFIGURATION
+
     def get_sink_objects(self):
         assert self.configuration
         fun = sink_type_translator[self.configuration["sink_type"]]
         return fun(self.configuration["sink_name"])
 
+    async def update_state(self):
+        self._paint_configuration = self._read_paint_configuration()
+
     def get_paint_configuration(self):
+        return self._paint_configuration
+
+    def _read_paint_configuration(self):
         for sink in self.get_sink_objects():
             value = int(sink.volume.value_flat * 100)
 
@@ -65,14 +87,7 @@ class VolumeCK(CircleKnob):
                 conf["backbox_color"] = "red"
                 conf["additional_text"] = "MUTED"
             return conf
-        return {
-            "draw_circle": False,
-            "percentage": "(off)",
-            "first_circle": 0,
-            "second_circle": 0,
-            "background": "black",
-            "backbox_color": "#4444",
-        }
+        return OFFLINE_CONFIGURATION
 
     async def rotate(self, right: bool):
         for sink in self.get_sink_objects():
