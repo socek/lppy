@@ -11,6 +11,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw  # noqa: E402
 from gi.repository import Gdk  # noqa: E402
 from gi.repository import Gio  # noqa: E402
+from gi.repository import GLib  # noqa: E402
 from gi.repository import Gtk  # noqa: E402
 from gi.repository import Pango  # noqa: E402
 
@@ -22,10 +23,13 @@ from lppy.gui.model import RIGHT_KNOBS  # noqa: E402
 from lppy.gui.model import SERVICE  # noqa: E402
 from lppy.gui.model import ConfigDocument  # noqa: E402
 from lppy.gui.model import discover_action_types  # noqa: E402
-from lppy.gui.model import reload_daemon  # noqa: E402
 from lppy.gui.model import slot_kind  # noqa: E402
+from lppy.gui.service import ServiceMonitor  # noqa: E402
+from lppy.gui.tray import MenuItem  # noqa: E402
+from lppy.gui.tray import TrayIcon  # noqa: E402
 
 APP_ID = "com.github.socek.lppy.Config"
+TRAY_WAIT_SECONDS = 5
 SECRET_KEY = re.compile(r"secret|token|password", re.IGNORECASE)
 
 CSS = """
@@ -60,7 +64,22 @@ button.slot.selected {
 .slot-id { font-size: 0.62em; opacity: 0.45; }
 .slot-small { font-size: 0.62em; }
 .name-view { padding: 8px; border-radius: 8px; }
+.status-dot { font-size: 1.1em; }
+.status-running { color: #4cc766; }
+.status-stopped { color: alpha(currentColor, 0.45); }
+.status-failed { color: #e64040; }
+.status-busy { color: #f2b233; }
 """
+
+
+def status_class(service: ServiceMonitor) -> str:
+    if service.state == "active":
+        return "running"
+    if service.state == "failed":
+        return "failed"
+    if service.state in ("activating", "deactivating", "reloading"):
+        return "busy"
+    return "stopped"
 
 
 def humanize_slot(slot: str) -> str:
@@ -123,7 +142,7 @@ class SlotButton(Gtk.Button):
 
 
 class ConfigWindow(Adw.ApplicationWindow):
-    def __init__(self, app, document: ConfigDocument, action_types, plugin_errors):
+    def __init__(self, app, document: ConfigDocument, action_types, plugin_errors, service):
         super().__init__(application=app, title="lppy configuration")
         self.set_default_size(1180, 720)
         self.document = document
@@ -133,6 +152,8 @@ class ConfigWindow(Adw.ApplicationWindow):
         self.selected_slot = "key1"
         self.slot_buttons: dict[str, SlotButton] = {}
         self._closing_confirmed = False
+        self.service = service
+        self._updating_switch = False
 
         self.toasts = Adw.ToastOverlay()
         toolbar_view = Adw.ToolbarView()
@@ -144,15 +165,17 @@ class ConfigWindow(Adw.ApplicationWindow):
         switcher = Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE)
         header.set_title_widget(switcher)
 
+        header.pack_start(self._build_service_controls())
+
         self.save_button = Gtk.Button(label="Save")
         self.save_button.add_css_class("suggested-action")
         self.save_button.set_tooltip_text("Save the configuration file (Ctrl+S)")
         self.save_button.connect("clicked", lambda *_: self.save())
-        restart_button = Gtk.Button(icon_name="view-refresh-symbolic")
-        restart_button.set_tooltip_text(f"Save and restart {SERVICE} to use the new configuration")
-        restart_button.connect("clicked", lambda *_: self.save(restart=True))
+        self.minimize_button = Gtk.Button(icon_name="go-down-symbolic", visible=False)
+        self.minimize_button.set_tooltip_text("Minimize to tray")
+        self.minimize_button.connect("clicked", lambda *_: self.set_visible(False))
         header.pack_end(self.save_button)
-        header.pack_end(restart_button)
+        header.pack_end(self.minimize_button)
         toolbar_view.add_top_bar(header)
         toolbar_view.set_content(self.stack)
 
@@ -172,10 +195,61 @@ class ConfigWindow(Adw.ApplicationWindow):
         for error in plugin_errors:
             self.toast(f"Plugin not loaded: {error}", timeout=0)
 
+    # lppy service
+
+    def _build_service_controls(self):
+        box = Gtk.Box(spacing=8, margin_start=4)
+        self.status_dot = Gtk.Label(label="●")
+        self.status_dot.add_css_class("status-dot")
+        self.status_label = Gtk.Label(label="Checking lppy…")
+        self.service_switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.service_switch.set_tooltip_text(f"Start or stop {SERVICE}")
+        self.service_switch.connect("notify::active", self._on_service_switch)
+        self.service_restart = Gtk.Button(icon_name="view-refresh-symbolic")
+        self.service_restart.set_tooltip_text(f"Restart {SERVICE} (reads the saved configuration again)")
+        self.service_restart.connect("clicked", lambda *_: self.service.restart())
+        box.append(self.status_dot)
+        box.append(Gtk.Label(label="lppy"))
+        box.append(self.service_switch)
+        box.append(self.status_label)
+        box.append(self.service_restart)
+        for widget in (self.status_label,):
+            widget.add_css_class("dim-label")
+        return box
+
+    def update_service(self):
+        service = self.service
+        for name in ("running", "stopped", "failed", "busy"):
+            self.status_dot.remove_css_class(f"status-{name}")
+        self.status_dot.add_css_class(f"status-{status_class(service)}")
+        self.status_label.set_label(service.describe())
+        tooltip = f"{SERVICE}: {service.state}" + (f" ({service.sub_state})" if service.sub_state else "")
+        self.status_dot.set_tooltip_text(tooltip)
+        self.status_label.set_tooltip_text(tooltip)
+        self._updating_switch = True
+        self.service_switch.set_active(service.running)
+        self._updating_switch = False
+        self.service_switch.set_sensitive(service.available)
+        self.service_restart.set_sensitive(service.available and service.running)
+
+    def _on_service_switch(self, switch, _):
+        if self._updating_switch:
+            return
+        if switch.get_active():
+            self.service.start()
+        else:
+            self.service.stop()
+
+    def set_tray_available(self, available: bool):
+        self.minimize_button.set_visible(available)
+
     # helpers
 
-    def toast(self, text: str, timeout: int = 3):
+    def toast(self, text: str, timeout: int = 3, button: str | None = None, on_button=None):
         toast = Adw.Toast(title=text, timeout=timeout)
+        if button:
+            toast.set_button_label(button)
+            toast.connect("button-clicked", lambda *_: on_button())
         self.toasts.add_toast(toast)
 
     def changed(self):
@@ -665,25 +739,32 @@ class ConfigWindow(Adw.ApplicationWindow):
 
     # saving
 
-    def save(self, restart: bool = False) -> bool:
+    def save(self) -> bool:
         try:
             self.document.save()
         except (OSError, tomllib.TOMLDecodeError) as error:
             self.toast(f"Not saved: {error}", timeout=0)
             return False
         self.changed()
-        if not restart:
-            self.toast(f"Saved {self.document.path}")
-            return True
-        error = reload_daemon()
-        if error:
-            self.toast(f"Saved, but {SERVICE} did not restart: {error}", timeout=0)
+        if self.service.running:
+            self.toast(
+                "Saved. Restart lppy to use the new configuration.",
+                timeout=8,
+                button="Restart lppy",
+                on_button=self.service.restart,
+            )
         else:
-            self.toast(f"Saved and restarted {SERVICE}")
+            self.toast(f"Saved {self.document.path}")
         return True
+
+    def quit_application(self):
+        """Close the window and the tray icon, asking about unsaved changes first."""
+        self.present()
+        self.close()
 
     def _on_close_request(self, *_):
         if not self.document.dirty or self._closing_confirmed:
+            self.get_application().quit()
             return False
         dialog = Adw.AlertDialog(heading="Save changes?", body="The configuration has unsaved changes.")
         dialog.add_response("cancel", "Cancel")
@@ -718,14 +799,14 @@ def short_repr(value) -> str:
 
 
 class ConfigApplication(Adw.Application):
-    def __init__(self, path: str | None = None):
+    def __init__(self, path: str | None = None, hidden: bool = False):
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
         self.path = path
+        self.hidden = hidden
 
     def do_activate(self):
-        window = self.get_active_window()
-        if window:
-            window.present()
+        if getattr(self, "window", None):
+            self.window.present()  # started again, or shown from the tray
             return
         provider = Gtk.CssProvider()
         provider.load_from_string(CSS)
@@ -744,7 +825,81 @@ class ConfigApplication(Adw.Application):
             dialog.present(window)
             return
         action_types, errors = discover_action_types()
-        ConfigWindow(self, document, action_types, errors).present()
+        self.service = ServiceMonitor(SERVICE)
+        window = ConfigWindow(self, document, action_types, errors, self.service)
+        self.window = window
+        self._started_service = False
+        self.service.connect("changed", self._on_service_changed)
+        self.service.connect("error", lambda _service, message: window.toast(f"lppy: {message}", timeout=6))
+        self.tray = self._create_tray(window)
+        if self.hidden and self.tray:
+            # Start in the tray. Without a panel to show the icon the window would be
+            # unreachable, so show it if the icon is not registered soon.
+            GLib.timeout_add_seconds(TRAY_WAIT_SECONDS, self._show_if_no_tray)
+        else:
+            window.present()
+
+    def _show_if_no_tray(self):
+        if not self.tray.registered:
+            self.window.present()
+            self.window.toast("No tray to start hidden in, so the window is shown")
+        return False
+
+    def _create_tray(self, window):
+        def toggle_window():
+            if window.get_visible():
+                window.set_visible(False)
+            else:
+                window.present()
+
+        def menu():
+            service = self.service
+            return [
+                MenuItem("Hide window" if window.get_visible() else "Show window", toggle_window),
+                MenuItem(separator=True),
+                MenuItem(f"lppy: {service.describe()}", enabled=False),
+                MenuItem(
+                    "Stop lppy" if service.running else "Start lppy",
+                    service.stop if service.running else service.start,
+                    enabled=service.available,
+                ),
+                MenuItem("Restart lppy", service.restart, enabled=service.available and service.running),
+                MenuItem(separator=True),
+                MenuItem("Quit", window.quit_application),
+            ]
+
+        try:
+            tray = TrayIcon("lppy-config", "lppy", toggle_window, menu)
+        except GLib.Error as error:
+            window.toast(f"No tray icon: {error.message}")
+            return None
+        tray.on_registered_changed = window.set_tray_available
+        # The menu shows "Show" or "Hide" depending on the window.
+        window.connect("notify::visible", lambda *_: tray.menu_changed())
+        self.hold()  # keep running while the window is hidden in the tray
+        return tray
+
+    def _on_service_changed(self, service):
+        window = self.window
+        window.update_service()
+        if self.tray:
+            self.tray.update(status_class(service), f"lppy: {service.describe()}")
+        if not self._started_service and service.loaded:
+            self._started_service = True
+            if service.state in ("inactive", "failed"):
+                service.start()
+                window.toast("lppy was not running, starting it")
+
+    def do_shutdown(self):
+        if getattr(self, "tray", None):
+            self.tray.close()
+        Adw.Application.do_shutdown(self)
+
+
+USAGE = """Usage: python -m lppy.gui [--hidden] [path to ldpy.toml]
+
+  --hidden  start in the tray without showing the window (for autostart)
+"""
 
 
 def main():
@@ -757,9 +912,16 @@ def main():
             builtins.ic = ic
         except ImportError:
             builtins.ic = print
-    # Usage: python -m lppy.gui [path to ldpy.toml]
-    path = sys.argv[1] if len(sys.argv) > 1 else None
-    return ConfigApplication(path).run(sys.argv[:1])
+    arguments = sys.argv[1:]
+    if "-h" in arguments or "--help" in arguments:
+        print(USAGE)
+        return 0
+    hidden = "--hidden" in arguments
+    paths = [argument for argument in arguments if argument != "--hidden"]
+    if any(path.startswith("-") for path in paths) or len(paths) > 1:
+        print(USAGE, file=sys.stderr)
+        return 2
+    return ConfigApplication(paths[0] if paths else None, hidden).run(sys.argv[:1])
 
 
 if __name__ == "__main__":

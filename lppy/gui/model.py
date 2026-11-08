@@ -5,7 +5,6 @@ stay as they were.
 """
 
 import os
-import subprocess
 import tomllib
 from dataclasses import dataclass
 from importlib import import_module
@@ -253,22 +252,3 @@ def separate_tables(text: str, headers: list[str]) -> str:
         if following is not None and lines[following - 1].strip():
             lines.insert(following, "")
     return "\n".join(lines)
-
-
-def reload_daemon() -> str | None:
-    """Restart the lppy service so it reads the new configuration; return an error or None."""
-    try:
-        subprocess.run(
-            ["systemctl", "--user", "restart", SERVICE],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-    except FileNotFoundError:
-        return "systemctl not found"
-    except subprocess.CalledProcessError as error:
-        return (error.stderr or error.stdout or str(error)).strip()
-    except subprocess.TimeoutExpired:
-        return f"restarting {SERVICE} timed out"
-    return None
