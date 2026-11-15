@@ -10,11 +10,14 @@ from lppy.driver.devices import LPDevice
 
 
 async def repaint_task(device: LPDevice):
+    """Paint the screen and the button colors every 0.1 s; dim the device when it is idle."""
     await device.repaint_buffer()
     while device.state:
         await sleep(0.1)
         try:
             await device.repaint_buffer()
+            await device.refresh_button_color()
+            await device.check_idle()
         except SerialException:
             device.state = False
             break
@@ -24,7 +27,7 @@ async def state_task(device: LPDevice):
     """Fetch external state for the resolvers on the current page, separately from painting."""
     while device.state:
         now = monotonic()
-        for resolver in device.pages[device.current_page].get_all_graphic_resolvers():
+        for resolver in device.pages[device.current_page].get_all_resolvers():
             await resolver.refresh_state(now)
         await sleep(0.05)
 

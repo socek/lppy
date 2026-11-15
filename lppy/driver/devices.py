@@ -5,6 +5,7 @@ from asyncio import wait_for
 from os.path import exists
 from struct import pack
 from struct import unpack
+from time import monotonic
 
 from PIL import Image
 from serial.serialutil import SerialException
@@ -22,6 +23,26 @@ Upgrade: websocket
 Sec-WebSocket-Key: xaxiscelo
 
 """
+
+# Vibration patterns of SET_VIBRATION, as used by other Loupedeck drivers (not verified on all
+# firmware versions).
+VIBRATIONS = {
+    "short": 0x01,
+    "medium": 0x0A,
+    "long": 0x0F,
+    "low": 0x31,
+    "short_low": 0x32,
+    "short_lower": 0x33,
+    "lower": 0x40,
+    "lowest": 0x41,
+    "buzz": 0x70,
+}
+
+# Events that wake the device from idle; the wake-up press itself does not reach the actions.
+WAKE_RELEASE = {
+    Commands.TOUCH: Commands.TOUCH_END,
+    Commands.BUTTON_PRESS: Commands.BUTTON_PRESS,
+}
 
 HANDSHAKE_RESPONSE = b"""HTTP/1.1 101 Switching Protocols\r
 Upgrade: websocket\r
@@ -70,6 +91,13 @@ class LPDevice:
         self.pages = {}
         self.current_page = "1"
         self.url: str | None = None
+        self.vibration: int | None = None
+        self.idle_timeout: float | None = None
+        self.idle_brightness = 0
+        self.idle = False
+        self.last_input = monotonic()
+        self._swallow_until: Commands | None = None
+        self._button_colors: dict[str, list[int]] = {}
 
     def setUp(self, application, configuration: dict, url: str):
         self.url = url
@@ -77,6 +105,10 @@ class LPDevice:
         self.configuration = configuration
         self.conn_configuration = {**self.configuration.get("connection", {})}
         self.partial_repaint = self.configuration.get("partial_repaint", True)
+        vibration = self.configuration.get("vibration", False)
+        self.vibration = VIBRATIONS.get(vibration) if isinstance(vibration, str) else None
+        self.idle_timeout = self.configuration.get("idle_timeout") or None
+        self.idle_brightness = self.configuration.get("idle_brightness", 0)
         for key, page_config in self.configuration["pages"].items():
             page = Page()
             page.setUp(self, page_config)
@@ -149,10 +181,34 @@ class LPDevice:
 
     async def send_configuration(self):
         assert self.configuration
-        brightness = self.configuration.get("brightness")
+        await self.set_brightness(self.configuration.get("brightness"))
+        self._button_colors = {}
+        await self.refresh_button_color()
+
+    async def set_brightness(self, brightness: int | None):
         if brightness is not None:
-            value = pack("B", brightness)
-            await self.write_command(Commands.SET_BRIGHTNESS, bytearray(value))
+            await self.write_command(Commands.SET_BRIGHTNESS, bytearray(pack("B", brightness)))
+
+    async def vibrate(self, pattern: int | None = None):
+        """Vibrate with `pattern`, or with the pattern configured in `vibration` (if any)."""
+        pattern = self.vibration if pattern is None else pattern
+        if pattern is not None:
+            await self.write_command(Commands.SET_VIBRATION, bytearray([pattern]))
+
+    async def check_idle(self):
+        """Dim the screen and turn off the buttons after `idle_timeout` seconds without input."""
+        if self.idle or not self.idle_timeout:
+            return
+        if monotonic() - self.last_input < self.idle_timeout:
+            return
+        self.idle = True
+        await self.set_brightness(self.idle_brightness)
+        await self.refresh_button_color()
+
+    async def wake_up(self):
+        self.idle = False
+        assert self.configuration
+        await self.set_brightness(self.configuration.get("brightness", 10))
         await self.refresh_button_color()
 
     async def write(
@@ -191,12 +247,23 @@ class LPDevice:
         await self.write(buff)
 
     async def handle_command(self, payload):
-        command = payload[0]
-        handler = self.handlers.get(Commands(command))
+        command = Commands(payload[0])
+        if command in (Commands.BUTTON_PRESS, Commands.KNOB_ROTATE, Commands.TOUCH, Commands.TOUCH_END):
+            self.last_input = monotonic()
+            if self._swallow_until is not None:
+                # The rest of the press that woke the device up.
+                if command == self._swallow_until:
+                    self._swallow_until = None
+                return
+            if self.idle:
+                await self.wake_up()
+                self._swallow_until = WAKE_RELEASE.get(command)
+                return
+        handler = self.handlers.get(command)
         if handler:
             await handler(payload[1:])
         else:
-            await self._debug_print(payload[1:], Commands(command))
+            await self._debug_print(payload[1:], command)
 
     def get_subscreen_name(self, x_axis: int, y_axis: int) -> str | None:
         for name, display in self.subdisplays.items():
@@ -241,12 +308,26 @@ class LPDevice:
     async def _ignore_command(self, payload):
         ...
 
+    def get_button_color(self, button_name: str) -> list[int]:
+        if self.idle:
+            return [0, 0, 0]
+        button = self.pages[self.current_page].action_resolvers.get(button_name)
+        if button is None or not hasattr(button, "get_color"):
+            return [0, 0, 0]
+        try:
+            return [int(part) for part in button.get_color()]
+        except Exception as error:
+            print(f"[{button_name}: color failed: {error!r}]")
+            return [0, 0, 0]
+
     async def refresh_button_color(self):
+        """Send the colors of the round buttons that changed since they were last sent."""
         for button_name in self.buttons:
-            button = self.pages[self.current_page].action_resolvers.get(button_name)
-            color = button.get_color() if button else [0, 0, 0]
-            index = self.get_index(button_name)
-            payload = bytearray([index] + color)
+            color = self.get_button_color(button_name)
+            if self._button_colors.get(button_name) == color:
+                continue
+            self._button_colors[button_name] = color
+            payload = bytearray([self.get_index(button_name)] + color)
             await self.write_command(Commands.SET_COLOR, payload)
 
     def get_index(self, name):

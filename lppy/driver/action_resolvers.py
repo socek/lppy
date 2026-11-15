@@ -4,26 +4,20 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from datetime import timedelta
-from functools import cache
 from traceback import print_exc
 from typing import Any
 from typing import NamedTuple
 
 from PIL import Image
 from PIL import ImageDraw
-from PIL import ImageFont
 
 from lppy.driver.consts import DISPLAY_IMAGE_MODE
-
-FONT_PATH = "/usr/share/fonts/TTF/Consolas-Regular.ttf"
+from lppy.driver.graphics import FONT_PATH  # noqa: F401  (kept for plugins importing it here)
+from lppy.driver.graphics import draw_label
+from lppy.driver.graphics import get_font
 
 
 class NothingToPaint(Exception): pass
-
-
-@cache
-def get_font(size: int = 12):
-    return ImageFont.truetype(FONT_PATH, size)
 
 
 class Suggestion(NamedTuple):
@@ -53,6 +47,9 @@ class ConfigField:
     optional: bool = False
     help: str = ""
     suggestions: Callable[[Mapping[str, Any]], Iterable[Suggestion | str]] | None = None
+    # For a field holding several values (e.g. "a, b"): choosing a suggestion adds it with
+    # this separator instead of replacing the text.
+    separator: str | None = None
 
     def get_suggestions(self, values: Mapping[str, Any]) -> list[Suggestion]:
         """The suggestions for `values`, without duplicates, in the order the function gave."""
@@ -65,25 +62,76 @@ class ConfigField:
         return list(result.values())
 
 
+ICON_FIELD = ConfigField(
+    "icon",
+    "Icon",
+    optional=True,
+    help="Image file, file name in ~/.config/lppy/icons or icon theme name, e.g. audio-input-microphone",
+)
+
+
 class ActionResolver:
+    """An action bound to a control.
+
+    A resolver that shows external state (volume, player status, ...) sets `state_interval` and
+    fetches that state in `update_state`; the device's state task calls it at most once per
+    `state_interval` seconds and right after any action on the resolver. Painting and button
+    colors must only read the state stored there, never wait on programs or services.
+
+    `config_fields` are the settings of this action; `common_config_fields` are settings every
+    action of its kind has (such as the icon of a screen key). The editor shows both.
+    """
+
     can_be_painted = False
     config_fields: tuple[ConfigField, ...] = ()
+    common_config_fields: tuple[ConfigField, ...] = ()
+    state_interval: float | None = None
 
     def __init__(self):
         self.page = None
         self.name: str | None = None
         self.configuration = None
+        self.plugin = None  # the LDPlugin that provides this resolver, set by the page
+        self._next_state_update = 0.0
 
     def setUp(self, page, name, configuration):
         self.page = page
         self.name = name
         self.configuration = configuration
 
+    @property
+    def settings(self) -> dict:
+        """The `[plugins.<name>]` settings of the plugin of this resolver."""
+        return getattr(self.plugin, "settings", None) or {}
+
     async def reset(self):
         pass
 
+    async def update_state(self):
+        pass
+
+    async def refresh_state(self, now: float):
+        if self.state_interval is None or now < self._next_state_update:
+            return
+        self._next_state_update = now + self.state_interval
+        try:
+            await self.update_state()
+        except Exception:
+            print(f"[{self.name}: state update failed]")
+            print_exc()
+
+    def invalidate_state(self):
+        """Fetch the state again on the next state task tick."""
+        self._next_state_update = 0.0
+
 
 class Button(ActionResolver):
+    """A round button with an RGB backlight.
+
+    `get_color` is read on every frame and the device sends the color only when it changed, so
+    a button can show state (fetched in `update_state`) as its color.
+    """
+
     def get_active_color(self):
         return [0, 102, 255]
 
@@ -115,62 +163,36 @@ class Button(ActionResolver):
 class GraphicActionResolver(ActionResolver):
     """Resolver drawn on the screen.
 
-    `get_paint_configuration` runs on every frame (every 0.1 s), so it must be cheap and must
-    not wait on external programs or services. A resolver that shows external state (volume,
-    player status, ...) sets `state_interval` and fetches that state in `update_state`; the
-    device's state task calls it at most once per `state_interval` seconds and right after
-    any action on the resolver.
+    `get_paint_configuration` runs on every frame (every 0.1 s), so it must be cheap; see
+    `ActionResolver` for fetching external state.
     """
 
     can_be_painted = True
-    state_interval: float | None = None
 
     def __init__(self):
         super().__init__()
         self._old_configuration = None
-        self._next_state_update = 0.0
 
     def get_paint_configuration(self):
         return {
             "background": "black",
         }
 
-    async def update_state(self):
-        pass
-
-    async def refresh_state(self, now: float):
-        if self.state_interval is None or now < self._next_state_update:
-            return
-        self._next_state_update = now + self.state_interval
-        try:
-            await self.update_state()
-        except Exception:
-            print(f"[{self.name}: state update failed]")
-            print_exc()
-
-    def invalidate_state(self):
-        """Fetch the state again on the next state task tick."""
-        self._next_state_update = 0.0
-
     def invalidate_image(self):
         """Paint the resolver again on the next frame, even if its configuration is the same."""
         self._old_configuration = None
 
     def paint_image(self, image: Image, conf: dict):
+        """Draw the label (and the icon, when set); `conf["text"]` adds lines under the label."""
         assert self.configuration
-        draw = ImageDraw.Draw(image)
-        font = get_font()
-
-        x, y, display_width, display_height = self._get_display_box()
-        _, _, text_width, text_height = draw.textbbox(
-            (0, 0), self.configuration["name"], font=font
-        )
-
-        draw.text(
-            ((display_width - text_width) / 2, (display_height - text_height) / 2),
-            self.configuration["name"],
-            font=font,
-            fill="white",
+        lines = [str(self.configuration.get("name", ""))]
+        if conf.get("text"):
+            lines.append(str(conf["text"]))
+        draw_label(
+            image,
+            "\n".join(line for line in lines if line),
+            icon=self.configuration.get("icon"),
+            fill=conf.get("foreground", "white"),
         )
 
     def _get_display_box(self):
@@ -279,6 +301,7 @@ class CircleKnob(Knob):
 
 
 class ScreenKey(GraphicActionResolver):
+    common_config_fields = (ICON_FIELD,)
     HOVER_TIMOUT = 0.1
     HOVER_FAIL_TIMEOUT = 3
 

@@ -10,6 +10,7 @@ from signal import SIGINT
 from signal import SIGTERM
 from signal import SIGUSR1
 from signal import signal
+from traceback import print_exc
 
 from lppy import plugins
 from lppy.driver.configuration import Configuration
@@ -89,8 +90,15 @@ class Application:
             device.state = False
         self.state = State.RESTART
 
+    @property
+    def running(self) -> bool:
+        return self.state == State.RUNNING
+
     async def run_all_tasks(self):
         async with TaskGroup() as tg:
+            for plugin in self.plugins.values():
+                if plugin.has_task:
+                    tg.create_task(run_plugin(plugin))
             while self.state == State.RUNNING:
                 async for task in self.start_devices_tasks():
                     tg.create_task(task)
@@ -103,6 +111,15 @@ class Application:
             loop = new_event_loop()
             set_event_loop(loop)
             loop.run_until_complete(ensure_future(self.run_all_tasks()))
+
+
+async def run_plugin(plugin: LDPlugin):
+    """Run the background task of a plugin; an error is logged instead of stopping lppy."""
+    try:
+        await plugin.run()
+    except Exception:
+        print(f"[plugin {plugin.name}: background task failed]")
+        print_exc()
 
 
 def get_plugins():
