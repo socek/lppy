@@ -81,6 +81,16 @@ class ExecSK(ScreenKey):
     config_fields = (ConfigField("cmd", "Command", help="Run by the shell when the key is touched"),)
 ```
 
+`choices` gives a fixed list shown as a drop-down. For values known only at run time, a field
+can give `suggestions`: a function that gets the current settings of the action and returns
+`Suggestion(value, description)`s or strings. The field stays free text, and a button next to it
+lists the suggestions, built again each time it opens. The PulseAudio volume knob uses it to list
+the sinks, sources or streams of the chosen type:
+
+```python
+ConfigField("sink_name", "Name", suggestions=suggest_sink_names)
+```
+
 ## Loupedeck Live protocol
 
 This is the protocol as implemented in `lppy/driver/`. It was not taken from official

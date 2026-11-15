@@ -1,8 +1,13 @@
+from collections.abc import Callable
+from collections.abc import Iterable
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from datetime import timedelta
 from functools import cache
 from traceback import print_exc
+from typing import Any
+from typing import NamedTuple
 
 from PIL import Image
 from PIL import ImageDraw
@@ -21,11 +26,25 @@ def get_font(size: int = 12):
     return ImageFont.truetype(FONT_PATH, size)
 
 
+class Suggestion(NamedTuple):
+    """A value offered for a `ConfigField`, with an optional description shown next to it."""
+
+    value: str
+    description: str = ""
+
+
 @dataclass(frozen=True)
 class ConfigField:
     """A setting of an action resolver, besides `name`, `plugin` and `type`.
 
     The configuration editor (lppy.gui) builds its form from these.
+
+    `choices` is a fixed list: the editor shows a drop-down and nothing else can be chosen.
+    `suggestions` is for values that exist only at run time, such as the PulseAudio sinks: the
+    field stays free text, and the editor lists what the function returns next to it. The
+    function gets the current settings of the action (so it can depend on another field) and
+    returns `Suggestion`s or plain strings. The editor calls it each time the list is opened,
+    so it should be quick; an exception is shown in the list instead of the values.
     """
 
     key: str
@@ -33,6 +52,17 @@ class ConfigField:
     choices: tuple[str, ...] | None = None
     optional: bool = False
     help: str = ""
+    suggestions: Callable[[Mapping[str, Any]], Iterable[Suggestion | str]] | None = None
+
+    def get_suggestions(self, values: Mapping[str, Any]) -> list[Suggestion]:
+        """The suggestions for `values`, without duplicates, in the order the function gave."""
+        if self.suggestions is None:
+            return []
+        result: dict[str, Suggestion] = {}
+        for item in self.suggestions(values):
+            suggestion = Suggestion(item) if isinstance(item, str) else Suggestion(*item)
+            result.setdefault(suggestion.value, suggestion)
+        return list(result.values())
 
 
 class ActionResolver:

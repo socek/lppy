@@ -2,6 +2,7 @@ from pulsectl import Pulse
 
 from lppy.driver.action_resolvers import CircleKnob
 from lppy.driver.action_resolvers import ConfigField
+from lppy.driver.action_resolvers import Suggestion
 
 pulse = Pulse("ldpy")
 
@@ -45,6 +46,33 @@ sink_type_translator = {
 }
 
 
+def _describe_stream(stream) -> str:
+    application = stream.proplist.get("application.name", "")
+    return f"{application}: {stream.proplist.get('media.name', '')}".strip(": ")
+
+
+def suggest_sink_names(values) -> list[Suggestion]:
+    """Names that exist now for the chosen `sink_type`, for the configuration editor."""
+    sink_type = values.get("sink_type")
+    if sink_type == "sink":
+        items = [Suggestion(sink.name, sink.description) for sink in pulse.sink_list()]
+    elif sink_type == "source":
+        items = [Suggestion(source.name, source.description) for source in pulse.source_list()]
+    elif sink_type == "sink-input":
+        items = [Suggestion(stream.name, _describe_stream(stream)) for stream in pulse.sink_input_list()]
+    elif sink_type == "application":
+        items = [
+            Suggestion(stream.proplist["application.name"], stream.proplist.get("media.name", ""))
+            for stream in pulse.sink_input_list()
+            if stream.proplist.get("application.name")
+        ]
+    elif sink_type == "stream-restore":
+        items = [Suggestion(stream.name) for stream in pulse.stream_restore_list()]
+    else:
+        return []
+    return sorted(items, key=lambda item: item.value.lower())
+
+
 OFFLINE_CONFIGURATION = {
     "draw_circle": False,
     "percentage": "(off)",
@@ -63,6 +91,7 @@ class VolumeCK(CircleKnob):
             "sink_name",
             "Name",
             help="Sink, source or stream name; for the application type the application name",
+            suggestions=suggest_sink_names,
         ),
     )
 

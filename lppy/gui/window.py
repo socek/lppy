@@ -577,8 +577,72 @@ class ConfigWindow(Adw.ApplicationWindow):
             self.document.set_value(table, field.key, entry.get_text(), remove_if_empty=field.optional)
             self.changed()
 
-        row.connect("changed", on_text)
+        handler = row.connect("changed", on_text)
+        if field.suggestions is not None:
+
+            def pick(value):
+                # set_text clears the entry first; store only the final value.
+                with row.handler_block(handler):
+                    row.set_text(value)
+                on_text(row)
+
+            row.add_suffix(self._suggestions_button(table, field, row, pick))
         return row
+
+    def _suggestions_button(self, table, field, entry_row, pick):
+        """A button listing the values the plugin suggests; choosing one fills the entry.
+
+        The list is built each time it opens, from the current settings of the action, so it
+        follows a change of another field (such as the sink type) and of the system.
+        """
+        button = Gtk.MenuButton(
+            icon_name="view-list-symbolic",
+            valign=Gtk.Align.CENTER,
+            tooltip_text="Choose from the available values",
+        )
+        button.add_css_class("flat")
+
+        def create_popup(menu_button):
+            popover = Gtk.Popover()
+            popover.set_child(self._suggestions_list(table, field, entry_row.get_text(), pick, menu_button))
+            menu_button.set_popover(popover)
+
+        button.set_create_popup_func(create_popup)
+        return button
+
+    def _suggestions_list(self, table, field, current, pick, menu_button):
+        try:
+            suggestions = field.get_suggestions(dict(table))
+        except Exception as error:  # the service of the plugin is not running, ...
+            return self._popover_message(f"Could not list the values:\n{error}")
+        if not suggestions:
+            return self._popover_message("Nothing available right now.")
+
+        listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        listbox.add_css_class("navigation-sidebar")
+        for suggestion in suggestions:
+            row = Adw.ActionRow(title=suggestion.value, subtitle=suggestion.description, activatable=True)
+            row.set_use_markup(False)
+            if suggestion.value == current:
+                row.add_suffix(Gtk.Image(icon_name="object-select-symbolic"))
+            listbox.append(row)
+
+        def on_activated(_listbox, row):
+            pick(suggestions[row.get_index()].value)
+            menu_button.popdown()
+
+        listbox.connect("row-activated", on_activated)
+        scroll = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            propagate_natural_height=True,
+            propagate_natural_width=True,
+            max_content_height=420,
+        )
+        scroll.set_child(listbox)
+        return scroll
+
+    def _popover_message(self, text):
+        return Gtk.Label(label=text, wrap=True, max_width_chars=40, margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
 
     def _value_row(self, table, key, title, on_change=None):
         """An editing row for a scalar value, matching its type."""
