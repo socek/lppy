@@ -11,10 +11,8 @@ its touch screen and maps buttons, knobs and touches to actions provided by plug
   `SIGINT`/`SIGTERM` exit.
 - `lppy/driver/` – the device protocol (`devices.py`), communication, state and repaint tasks
   (`tasks.py`), command codes (`consts.py`), pages and action resolvers.
-- `lppy/plugins/` – actions you can bind to keys and knobs: `pulseaudio`, `spotify`,
-  `playerctl`, `obs`, `runscript`, `pages`, `discord` (and an unfinished `rest`).
-  `discord` mutes and deafens in Vesktop through the MuteControl Vencord plugin and its Unix
-  socket `$XDG_RUNTIME_DIR/vesktop-mute.sock`.
+- `lppy/plugins/` – actions you can bind to keys, knobs and buttons (see [Plugins](#plugins)).
+- `lppy/gui/` – the configuration editor; `lppy/tests/` – tests (`poetry run pytest`).
 
 Each connected device runs three tasks:
 
@@ -23,11 +21,19 @@ Each connected device runs three tasks:
   and sends the parts that changed.
 - `state_task` fetches external state (volume, player status, OBS scene, ...). A resolver that
   shows such state sets `state_interval` and fetches it in `async def update_state()`; the task
-  calls it at most once per interval and right after an action on that resolver.
+  calls it at most once per interval and right after an action on that resolver. This works for
+  keys, knobs and round buttons alike.
 
 `get_paint_configuration()` runs on every frame, so it should only read state stored by
 `update_state()`. Waiting on a program or service there blocks the event loop, which also delays
-button presses.
+button presses. The same holds for `get_color()` of round buttons: the repaint task reads the
+colors on every frame and sends only those that changed, so a button can show state too (red
+while muted, ...).
+
+A plugin can also run a task of its own next to the device tasks by overriding `async def run()`
+(the Hyprland plugin follows Hyprland events this way); it has to return soon after
+`self.app.running` turns false. A resolver reaches its plugin as `self.plugin`, and the plugin's
+`[plugins.<name>]` table as `self.settings`.
 
 ## Configuration
 
@@ -39,6 +45,30 @@ plugin action bound to every key and knob. Device configuration options handled 
 | `brightness` | not set | screen brightness sent on connect |
 | `partial_repaint` | `true` | send only changed screen areas; `false` sends the whole screen on every change |
 | `connection` | `{}` | extra arguments for the serial connection, such as `baudrate` |
+| `vibration` | off | vibrate when a screen key with an action is touched: `short`, `medium`, `long`, `low`, `short_low`, `short_lower`, `lower`, `lowest`, `buzz` |
+| `idle_timeout` | off | seconds without input before the screen dims to `idle_brightness` and the buttons go dark; the touch that wakes the device does not run an action |
+| `idle_brightness` | `0` | brightness while idle |
+
+### Actions
+
+Every action has `plugin`, `type` and `name` (the label), and the settings of its type. Screen keys
+also take `icon`: an image file (PNG or SVG), a file in `~/.config/lppy/icons`, or an icon theme
+name such as `audio-input-microphone` (looked up in Papirus, Breeze, Adwaita and hicolor;
+`*-symbolic` icons are drawn white).
+
+A key, knob or button can run other actions when it is held (½ s) or tapped twice:
+
+```toml
+[configs.main.pages.1.action_resolvers.key1]
+name = "Mic"
+plugin = "discord"
+type = "mute"
+hold = {plugin = "discord", type = "deafen_button"}
+double_tap = {plugin = "runscript", type = "exec_button", cmd = "pavucontrol"}
+```
+
+A gesture can run a key or a button action. Controls without gestures react at once; with a
+`double_tap`, a single tap waits 0.3 s to tell the two apart.
 
 ## Configuration editor
 
@@ -58,11 +88,15 @@ shows the window of the running one. For Hyprland autostart:
 exec-once = cd ~/projects/lppy && poetry run python -m lppy.gui --hidden
 ```
 
-- **Layout** shows the device: six knobs, twelve touch keys and eight round buttons. Click a
-  control to choose its action, label and settings. Only actions that fit the control are
-  offered (screen key, knob or button). Pages and configurations can be added and removed.
-- **Settings** edits the devices (serial port and configuration), brightness, partial repaint
-  and the plugin settings in `[plugins]`.
+- **Layout** shows the device: six knobs, twelve touch keys and eight round buttons. Keys and
+  knobs are drawn by the same code as on the device (before any state is known, so a volume knob
+  shows "(off)"). Click a control to choose its action, label, icon, settings and gestures. Only
+  actions that fit the control are offered (screen key, knob or button). Pages and
+  configurations can be added and removed.
+- **Settings** edits the devices (serial port and configuration), brightness, partial repaint,
+  vibration, dimming, and the plugin settings in `[plugins]`: those a plugin declares in
+  `settings_fields` are always shown, and their table is added to the file once a value is
+  set.
 - **Save** (Ctrl+S) writes the file and keeps the previous one as `ldpy.toml.bak` on the first
   save. While lppy runs, a notification offers to restart it so it reads the new configuration.
 - The header shows whether `lppy.service` (systemd user service) runs, with a switch to start
@@ -90,6 +124,54 @@ the sinks, sources or streams of the chosen type:
 ```python
 ConfigField("sink_name", "Name", suggestions=suggest_sink_names)
 ```
+
+A field holding several values, such as a comma separated list, sets `separator=", "`; choosing a
+suggestion then adds it to the list instead of replacing the text.
+
+## Plugins
+
+| Plugin | Type | Control | What it does |
+|---|---|---|---|
+| `pulseaudio` | `volume` | knob | volume of a sink, source or stream; press mutes |
+| | `mute`, `mute_button` | key, button | mute of a sink, source or stream, shown red / green |
+| | `default_sink` | key | makes a sink the default output; highlighted while it is |
+| | `cycle_sinks` | key | switches the default output through `sinks` (comma separated); shows the current one |
+| `spotify` | `play_pause`, `next`, `previous` | key | Spotify over D-Bus (MPRIS) |
+| | `now_playing` | key | album cover and title; touch plays or pauses |
+| | `seek` | knob | position in the song; turning seeks by `step` seconds, press plays or pauses |
+| `playerctl` | `play_pause`, `next`, `previous` | key | any MPRIS player through playerctl |
+| `obs` | `set_scene`, `input_volume` | key, knob | OBS over obs-websocket |
+| `runscript` | `exec`, `exec_button` | key, button | runs `cmd`; with `state_cmd` shows its result: exit code 0 is on (`on_color`), otherwise `off_color`, the first output line is shown on keys; checked every `interval` seconds |
+| `page` | `choose` | button | switches to `page` |
+| `discord` | `mute`, `deafen`, `mute_button`, `deafen_button` | key, button | mute and deafen in Vesktop, with the state as color |
+| | `speaking` | key | who speaks in your voice channel |
+| | `user_volume` | knob | local volume of one person (`user`: name or id) |
+| `hyprland` | `workspace` | key | switches to a workspace (`3`, `name:web`); highlighted while active |
+| `homeassistant` | `toggle`, `toggle_button` | key, button | toggles an entity (light, switch, scene, ...) |
+| | `state` | key | state of any entity with its unit |
+| | `brightness` | knob | brightness of a light; press toggles it |
+| `sysmon` | `monitor`, `monitor_knob` | key, knob | `cpu`, `memory`, `temperature` (`sensor`), `gpu` (amdgpu or nvidia-smi) or `load`, with a chart on keys |
+
+Plugin settings:
+
+```toml
+[plugins.homeassistant]
+url = "http://homeassistant.local:8123"
+token = "..."          # a long-lived access token
+
+[plugins.hyprland.auto_pages]
+# window class (regular expression for the whole class) = page
+"com\\.obsproject\\.Studio" = "2"
+"steam_app_.*" = "3"
+```
+
+With `auto_pages` every device shows the page of the focused window, and goes back to the page it
+showed before when focus moves to a window without a page (unless the page was changed by hand).
+
+`discord` talks to the MuteControl Vencord plugin in Vesktop through its Unix socket
+`$XDG_RUNTIME_DIR/vesktop-mute.sock` (commands `status`, `toggle`, `toggle-deafen`, `voice`,
+`volume <user id> <change>`, ...). The Hyprland plugin finds the running instance itself, so it
+also works when lppy runs as a systemd service without `HYPRLAND_INSTANCE_SIGNATURE`.
 
 ## Loupedeck Live protocol
 
@@ -170,7 +252,7 @@ All multi-byte integers are big-endian.
 | `0x07` | `VERSION` | – | defined, unused |
 | `0x0D` | `MCU` | – | defined, unused |
 | `0x0F` | `DRAW` | – | defined, unused |
-| `0x1B` | `SET_VIBRATION` | – | defined, unused |
+| `0x1B` | `SET_VIBRATION` | host → device | 1 byte pattern (see `VIBRATIONS` in `devices.py`; values from other drivers, not verified on every firmware) |
 | `0x52` | `TOUCH_CT` | – | defined, unused |
 | `0x72` | `TOUCH_END_CT` | – | defined, unused |
 

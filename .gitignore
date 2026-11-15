@@ -1,3 +1,6 @@
 .env
 *.pyc
 pyrightconfig.json
+.coverage
+htmlcov/
+.pytest_cache/
