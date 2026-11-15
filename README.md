@@ -12,7 +12,9 @@ its touch screen and maps buttons, knobs and touches to actions provided by plug
 - `lppy/driver/` – the device protocol (`devices.py`), communication, state and repaint tasks
   (`tasks.py`), command codes (`consts.py`), pages and action resolvers.
 - `lppy/plugins/` – actions you can bind to keys and knobs: `pulseaudio`, `spotify`,
-  `playerctl`, `obs`, `runscript`, `pages` (and an unfinished `rest`).
+  `playerctl`, `obs`, `runscript`, `pages`, `discord` (and an unfinished `rest`).
+  `discord` mutes and deafens in Vesktop through the MuteControl Vencord plugin and its Unix
+  socket `$XDG_RUNTIME_DIR/vesktop-mute.sock`.
 
 Each connected device runs three tasks:
 
