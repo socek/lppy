@@ -22,7 +22,9 @@ from lppy.driver.action_resolvers import ConfigField
 from lppy.driver.action_resolvers import GraphicActionResolver
 from lppy.driver.action_resolvers import Knob
 from lppy.driver.consts import DEFAULT_CONFIGURATION_PATH
+from lppy.driver.devices import VIBRATIONS
 from lppy.driver.devices import LoupeDeckLive
+from lppy.driver.page import GESTURES
 from lppy.driver.plugin import LDPlugin
 
 KEYS = [f"key{number}" for number in range(1, 13)]
@@ -30,6 +32,8 @@ LEFT_KNOBS = ["knob1", "knob2", "knob3"]
 RIGHT_KNOBS = ["knob4", "knob5", "knob6"]
 BUTTONS = [LoupeDeckLive.button_indexes[index] for index in range(7, 15)]
 RESERVED_KEYS = ("name", "plugin", "type")
+GESTURE_LABELS = {"hold": "Hold", "double_tap": "Double tap"}
+VIBRATION_CHOICES = ("off",) + tuple(VIBRATIONS)
 SERVICE = "lppy.service"
 
 
@@ -54,7 +58,23 @@ class ActionType:
 
     @property
     def fields(self) -> tuple[ConfigField, ...]:
-        return getattr(self.resolver, "config_fields", ())
+        """The settings of the action, then those every action of its kind has (the icon)."""
+        own = getattr(self.resolver, "config_fields", ())
+        common = getattr(self.resolver, "common_config_fields", ())
+        own_keys = {field.key for field in own}
+        return tuple(own) + tuple(field for field in common if field.key not in own_keys)
+
+
+    @property
+    def own_fields(self) -> tuple[ConfigField, ...]:
+        """The settings of the action alone, without those of its kind (for gestures)."""
+        return tuple(getattr(self.resolver, "config_fields", ()))
+
+
+@dataclass(frozen=True)
+class PluginSettings:
+    name: str
+    fields: tuple[ConfigField, ...]
 
 
 def resolver_kind(resolver: type) -> str | None:
@@ -67,26 +87,48 @@ def resolver_kind(resolver: type) -> str | None:
     return None
 
 
-def discover_action_types() -> tuple[list[ActionType], list[str]]:
-    """Action types of all plugins, and the plugins that failed to load."""
-    types = []
-    errors = []
+def gesture_types(action_types: list[ActionType]) -> list[ActionType]:
+    """Actions a hold or a double tap can run: those started by a touch or a press."""
+    return [action_type for action_type in action_types if action_type.kind in ("key", "button")]
+
+
+def iter_plugin_classes():
+    """(module name, plugin class) of every plugin, or (module name, error) when it fails."""
     for _, module_name, _ in iter_modules([dirname(plugins.__file__)]):
         try:
             module = import_module(f"lppy.plugins.{module_name}.plugin")
         except ModuleNotFoundError:
             continue
         except Exception as error:  # a plugin that cannot connect to its service, ...
-            errors.append(f"{module_name}: {error}")
+            yield module_name, error
             continue
         for obj in vars(module).values():
-            if not (isinstance(obj, type) and issubclass(obj, LDPlugin) and obj is not LDPlugin):
-                continue
-            plugin = obj()
-            for type_name, resolver in plugin.get_action_resolvers().items():
-                kind = resolver_kind(resolver)
-                if kind:
-                    types.append(ActionType(plugin.name, type_name, resolver, kind))
+            if isinstance(obj, type) and issubclass(obj, LDPlugin) and obj is not LDPlugin:
+                yield module_name, obj
+
+
+def discover_plugin_settings() -> list[PluginSettings]:
+    """Settings that plugins declare for `[plugins.<name>]`."""
+    result = []
+    for _, plugin in iter_plugin_classes():
+        if isinstance(plugin, type) and getattr(plugin, "settings_fields", ()):
+            result.append(PluginSettings(plugin.name, tuple(plugin.settings_fields)))
+    return sorted(result, key=lambda settings: settings.name)
+
+
+def discover_action_types() -> tuple[list[ActionType], list[str]]:
+    """Action types of all plugins, and the plugins that failed to load."""
+    types = []
+    errors = []
+    for module_name, plugin_class in iter_plugin_classes():
+        if isinstance(plugin_class, Exception):
+            errors.append(f"{module_name}: {plugin_class}")
+            continue
+        plugin = plugin_class()
+        for type_name, resolver in plugin.get_action_resolvers().items():
+            kind = resolver_kind(resolver)
+            if kind:
+                types.append(ActionType(plugin.name, type_name, resolver, kind))
     types.sort(key=lambda action_type: action_type.label)
     return types, errors
 
@@ -187,13 +229,37 @@ class ConfigDocument:
             return
         table["plugin"] = action_type.plugin
         table["type"] = action_type.type
-        field_keys = {field.key for field in action_type.fields}
+        field_keys = {field.key for field in action_type.fields} | set(GESTURES)
         for key in [key for key in table if key not in RESERVED_KEYS and key not in field_keys]:
             del table[key]
         for field in action_type.fields:
             if field.key not in table and not field.optional:
                 table[field.key] = field.choices[0] if field.choices else ""
         self.dirty = True
+
+    def set_gesture(self, resolver: Table, gesture: str, action_type: ActionType | None) -> Table | None:
+        """Bind `action_type` to a gesture (`hold`, `double_tap`) of a control, or remove it."""
+        current = resolver.get(gesture)
+        if action_type is None:
+            if gesture in resolver:
+                del resolver[gesture]
+                self.dirty = True
+            return None
+        if (
+            isinstance(current, dict)
+            and current.get("plugin") == action_type.plugin
+            and current.get("type") == action_type.type
+        ):
+            return current
+        table = tomlkit.inline_table()
+        table["plugin"] = action_type.plugin
+        table["type"] = action_type.type
+        for field in action_type.own_fields:
+            if not field.optional:
+                table[field.key] = field.choices[0] if field.choices else ""
+        resolver[gesture] = table
+        self.dirty = True
+        return resolver[gesture]
 
     def clear_slot(self, config_name: str, page_name: str, slot: str):
         resolvers = self.resolvers(config_name, page_name)
@@ -233,6 +299,53 @@ class ConfigDocument:
 
     def plugin_settings(self) -> Table:
         return self._table(self.doc, "plugins")
+
+
+class LazyTable:
+    """A table that is added to `parent` only when a value is first stored in it.
+
+    The editor shows the declared settings of every plugin; this keeps the file free of empty
+    `[plugins.<name>]` tables for the plugins that are not set up.
+    """
+
+    def __init__(self, parent, key: str):
+        self.parent = parent
+        self.key = key
+
+    @property
+    def table(self):
+        return self.parent.get(self.key)
+
+    def get(self, key, default=None):
+        table = self.table
+        return table.get(key, default) if table is not None else default
+
+    def __contains__(self, key) -> bool:
+        table = self.table
+        return table is not None and key in table
+
+    def __getitem__(self, key):
+        table = self.table
+        if table is None:
+            raise KeyError(key)
+        return table[key]
+
+    def __setitem__(self, key, value):
+        if self.key not in self.parent:
+            self.parent[self.key] = tomlkit.table()
+        self.parent[self.key][key] = value
+
+    def __delitem__(self, key):
+        del self.parent[self.key][key]
+
+    def __iter__(self):
+        return iter(self.table or ())
+
+    def keys(self):
+        return list(self)
+
+    def items(self):
+        return [(key, self[key]) for key in self]
 
 
 def separate_tables(text: str, headers: list[str]) -> str:

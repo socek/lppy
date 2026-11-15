@@ -22,8 +22,14 @@ from lppy.gui.model import RESERVED_KEYS  # noqa: E402
 from lppy.gui.model import RIGHT_KNOBS  # noqa: E402
 from lppy.gui.model import SERVICE  # noqa: E402
 from lppy.gui.model import ConfigDocument  # noqa: E402
+from lppy.gui.model import GESTURE_LABELS  # noqa: E402
+from lppy.gui.model import VIBRATION_CHOICES  # noqa: E402
+from lppy.gui.model import LazyTable  # noqa: E402
 from lppy.gui.model import discover_action_types  # noqa: E402
+from lppy.gui.model import discover_plugin_settings  # noqa: E402
+from lppy.gui.model import gesture_types  # noqa: E402
 from lppy.gui.model import slot_kind  # noqa: E402
+from lppy.gui.preview import render_slot  # noqa: E402
 from lppy.gui.service import ServiceMonitor  # noqa: E402
 from lppy.gui.tray import MenuItem  # noqa: E402
 from lppy.gui.tray import TrayIcon  # noqa: E402
@@ -63,6 +69,7 @@ button.slot.selected {
 .slot-subtitle { font-size: 0.68em; opacity: 0.6; }
 .slot-id { font-size: 0.62em; opacity: 0.45; }
 .slot-small { font-size: 0.62em; }
+.slot-preview { border-radius: 6px; }
 .name-view { padding: 8px; border-radius: 8px; }
 .status-dot { font-size: 1.1em; }
 .status-running { color: #4cc766; }
@@ -110,6 +117,13 @@ class SlotButton(Gtk.Button):
             self.title.add_css_class("slot-small")
         self.subtitle = Gtk.Label(justify=Gtk.Justification.CENTER, wrap=True, max_width_chars=12)
         self.subtitle.add_css_class("slot-subtitle")
+        self.preview = Gtk.Picture(
+            can_shrink=True, content_fit=Gtk.ContentFit.CONTAIN, visible=False, halign=Gtk.Align.CENTER
+        )
+        self.preview.add_css_class("slot-preview")
+        size = 84 if self.kind == "key" else 52
+        self.preview.set_size_request(size, size)
+        box.append(self.preview)
         box.append(self.title)
         box.append(self.subtitle)
         if self.kind != "button":
@@ -118,7 +132,12 @@ class SlotButton(Gtk.Button):
             box.append(slot_id)
         self.set_child(box)
 
-    def show(self, resolver, selected: bool):
+    def show(self, resolver, selected: bool, preview=None):
+        """Show the slot; `preview` (a Gdk.Texture of the device image) replaces the labels."""
+        self.preview.set_paintable(preview)
+        self.preview.set_visible(preview is not None)
+        self.title.set_visible(preview is None)
+        self.subtitle.set_visible(preview is None)
         if resolver is None:
             self.add_css_class("empty")
             self.title.set_label("+")
@@ -147,6 +166,7 @@ class ConfigWindow(Adw.ApplicationWindow):
         self.set_default_size(1180, 720)
         self.document = document
         self.action_types = action_types
+        self.plugin_settings = discover_plugin_settings()
         self.config_name = (document.config_names() or ["main"])[0]
         self.page_name = None
         self.selected_slot = "key1"
@@ -434,13 +454,21 @@ class ConfigWindow(Adw.ApplicationWindow):
         return self.document.resolver(self.config_name, self.page_name, self.selected_slot)
 
     def refresh_deck(self):
-        for slot, button in self.slot_buttons.items():
-            resolver = self.document.resolver(self.config_name, self.page_name, slot)
-            button.show(resolver, slot == self.selected_slot)
+        for slot in self.slot_buttons:
+            self.refresh_slot(slot)
+
+    def find_action_type(self, resolver):
+        if resolver is None:
+            return None
+        return next(
+            (t for t in self.action_types if (t.plugin, t.type) == (resolver.get("plugin"), resolver.get("type"))),
+            None,
+        )
 
     def refresh_slot(self, slot: str):
         resolver = self.document.resolver(self.config_name, self.page_name, slot)
-        self.slot_buttons[slot].show(resolver, slot == self.selected_slot)
+        preview = render_slot(self.find_action_type(resolver), resolver, slot) if resolver is not None else None
+        self.slot_buttons[slot].show(resolver, slot == self.selected_slot, preview)
 
     # editor panel
 
@@ -518,10 +546,13 @@ class ConfigWindow(Adw.ApplicationWindow):
         if fields:
             settings_group = Adw.PreferencesGroup(title="Settings")
             for field in fields:
-                settings_group.add(self._field_row(resolver, field))
+                settings_group.add(self._field_row(resolver, field, on_change=lambda: self.refresh_slot(slot)))
             page.add(settings_group)
 
-        known = set(RESERVED_KEYS) | {field.key for field in fields}
+        if kind in ("key", "button", "knob"):
+            page.add(self._gestures_group(resolver, kind))
+
+        known = set(RESERVED_KEYS) | {field.key for field in fields} | set(GESTURE_LABELS)
         extra = [key for key in resolver if key not in known]
         if extra:
             extra_group = Adw.PreferencesGroup(
@@ -549,7 +580,41 @@ class ConfigWindow(Adw.ApplicationWindow):
         page.add(remove_group)
         self.editor_scroll.set_child(page)
 
-    def _field_row(self, table, field):
+    def _gestures_group(self, resolver, kind):
+        """Actions run when the control is held or tapped twice, each with its settings."""
+        group = Adw.PreferencesGroup(
+            title="Gestures",
+            description="Another action for holding the control (½ s) or tapping it twice. "
+            "With a double tap set, a single tap waits a moment to tell them apart.",
+        )
+        choices = gesture_types(self.action_types)
+        labels = ["None"] + [action_type.label for action_type in choices]
+        for gesture, title in GESTURE_LABELS.items():
+            current = resolver.get(gesture)
+            selected = 0
+            if isinstance(current, dict):
+                label = f"{current.get('plugin')} / {current.get('type')}"
+                selected = labels.index(label) if label in labels else 0
+            row = Adw.ComboRow(title=title, model=Gtk.StringList.new(labels))
+            row.set_selected(selected)
+
+            def on_gesture(combo, _, gesture=gesture):
+                index = combo.get_selected()
+                action_type = choices[index - 1] if index > 0 else None
+                self.document.set_gesture(resolver, gesture, action_type)
+                self.refresh_editor()
+                self.changed()
+
+            row.connect("notify::selected", on_gesture)
+            group.add(row)
+            if isinstance(current, dict) and selected > 0:
+                for field in choices[selected - 1].own_fields:
+                    field_row = self._field_row(current, field)
+                    field_row.set_title(f"{title}: {field.label}" + (" (optional)" if field.optional else ""))
+                    group.add(field_row)
+        return group
+
+    def _field_row(self, table, field, on_change=None):
         if field.choices:
             choices = list(field.choices)
             current = table.get(field.key)
@@ -564,11 +629,14 @@ class ConfigWindow(Adw.ApplicationWindow):
             def on_choice(combo, _):
                 self.document.set_value(table, field.key, choices[combo.get_selected()])
                 self.changed()
+                if on_change:
+                    on_change()
 
             row.connect("notify::selected", on_choice)
             return row
 
-        row = Adw.EntryRow(title=field.label + (" (optional)" if field.optional else ""))
+        title = field.label + (" (optional)" if field.optional else "")
+        row = Adw.PasswordEntryRow(title=title) if SECRET_KEY.search(field.key) else Adw.EntryRow(title=title)
         row.set_text(str(table.get(field.key, "")))
         if field.help:
             row.set_tooltip_text(field.help)
@@ -576,11 +644,19 @@ class ConfigWindow(Adw.ApplicationWindow):
         def on_text(entry):
             self.document.set_value(table, field.key, entry.get_text(), remove_if_empty=field.optional)
             self.changed()
+            if on_change:
+                on_change()
 
         handler = row.connect("changed", on_text)
         if field.suggestions is not None:
 
             def pick(value):
+                text = row.get_text().strip()
+                if field.separator and text:
+                    parts = [part.strip() for part in text.split(field.separator.strip())]
+                    if value in parts:
+                        return
+                    value = text.rstrip(field.separator.strip() + " ") + field.separator + value
                 # set_text clears the entry first; store only the final value.
                 with row.handler_block(handler):
                     row.set_text(value)
@@ -700,8 +776,20 @@ class ConfigWindow(Adw.ApplicationWindow):
 
         add_group(self._devices_group())
         add_group(self._config_group())
+        declared = {settings.name for settings in self.plugin_settings}
+        for settings in self.plugin_settings:
+            table = LazyTable(LazyTable(self.document.doc, "plugins"), settings.name)
+            group = Adw.PreferencesGroup(title=f"Plugin “{settings.name}”")
+            for field in settings.fields:
+                group.add(self._field_row(table, field))
+            for key, value in table.items():
+                if key not in {field.key for field in settings.fields} and not isinstance(value, dict):
+                    group.add(self._value_row(table, key, key))
+            add_group(group)
         plugin_settings = self.document.doc.get("plugins", {})
         for title, table in iter_tables(plugin_settings, "Plugin"):
+            if title in {f"Plugin “{name}”" for name in declared}:
+                continue
             group = Adw.PreferencesGroup(title=title)
             for key, value in table.items():
                 if isinstance(value, dict):
@@ -799,6 +887,48 @@ class ConfigWindow(Adw.ApplicationWindow):
 
         partial.connect("notify::active", on_partial)
         group.add(partial)
+
+        vibration = Adw.ComboRow(
+            title="Vibration",
+            subtitle="Short vibration when a screen key is touched",
+            model=Gtk.StringList.new(list(VIBRATION_CHOICES)),
+        )
+        current = config.get("vibration") or "off"
+        vibration.set_selected(VIBRATION_CHOICES.index(current) if current in VIBRATION_CHOICES else 0)
+
+        def on_vibration(combo, _):
+            value = VIBRATION_CHOICES[combo.get_selected()]
+            self.document.set_value(config, "vibration", None if value == "off" else value, remove_if_empty=True)
+            self.changed()
+
+        vibration.connect("notify::selected", on_vibration)
+        group.add(vibration)
+
+        idle = Adw.SpinRow.new_with_range(0, 3600, 30)
+        idle.set_title("Dim after")
+        idle.set_subtitle("Seconds without use before the screen dims and the buttons go dark; 0 never")
+        idle.set_value(int(config.get("idle_timeout", 0) or 0))
+
+        def on_idle(spin, _):
+            value = int(spin.get_value())
+            self.document.set_value(config, "idle_timeout", value or None, remove_if_empty=True)
+            self.changed()
+
+        idle.connect("notify::value", on_idle)
+        group.add(idle)
+
+        idle_brightness = Adw.SpinRow.new_with_range(0, 10, 1)
+        idle_brightness.set_title("Dimmed brightness")
+        idle_brightness.set_subtitle("Brightness while dimmed; touching anything restores it")
+        idle_brightness.set_value(int(config.get("idle_brightness", 0)))
+
+        def on_idle_brightness(spin, _):
+            value = int(spin.get_value())
+            self.document.set_value(config, "idle_brightness", value or None, remove_if_empty=True)
+            self.changed()
+
+        idle_brightness.connect("notify::value", on_idle_brightness)
+        group.add(idle_brightness)
         return group
 
     # saving
