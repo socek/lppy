@@ -2,6 +2,8 @@ from lppy.driver.plugin import LDPlugin
 from lppy.plugins.spotify.keys import NextSK
 from lppy.plugins.spotify.keys import PlayPauseSK
 from lppy.plugins.spotify.keys import PreviousSK
+from lppy.plugins.spotify.now_playing import NowPlayingSK
+from lppy.plugins.spotify.now_playing import SeekCK
 
 
 class SpotifyPlugin(LDPlugin):
@@ -12,4 +14,6 @@ class SpotifyPlugin(LDPlugin):
             "play_pause": PlayPauseSK,
             "next": NextSK,
             "previous": PreviousSK,
+            "now_playing": NowPlayingSK,
+            "seek": SeekCK,
         }
