@@ -172,8 +172,12 @@ class ConfigWindow(Adw.ApplicationWindow):
         self.config_name = (document.config_names() or ["main"])[0]
         self.page_name = None
         self.selected_slot = "key1"
+        # ((config, page, slot), plugin) chosen in the editor before choosing its action.
+        self.chosen_plugin: tuple[tuple, str] | None = None
         self.slot_buttons: dict[str, SlotButton] = {}
         self._closing_confirmed = False
+        self._quitting = False  # Quit was chosen in the tray menu
+        self.tray_available = False
         self.service = service
         self._updating_switch = False
 
@@ -193,11 +197,7 @@ class ConfigWindow(Adw.ApplicationWindow):
         self.save_button.add_css_class("suggested-action")
         self.save_button.set_tooltip_text("Save the configuration file (Ctrl+S)")
         self.save_button.connect("clicked", lambda *_: self.save())
-        self.minimize_button = Gtk.Button(icon_name="go-down-symbolic", visible=False)
-        self.minimize_button.set_tooltip_text("Minimize to tray")
-        self.minimize_button.connect("clicked", lambda *_: self.set_visible(False))
         header.pack_end(self.save_button)
-        header.pack_end(self.minimize_button)
         toolbar_view.add_top_bar(header)
         toolbar_view.set_content(self.stack)
 
@@ -267,7 +267,7 @@ class ConfigWindow(Adw.ApplicationWindow):
             self.service.stop()
 
     def set_tray_available(self, available: bool):
-        self.minimize_button.set_visible(available)
+        self.tray_available = available
 
     # helpers
 
@@ -486,39 +486,92 @@ class ConfigWindow(Adw.ApplicationWindow):
         page = Adw.PreferencesPage()
 
         compatible = [action_type for action_type in self.available_types() if action_type.kind == kind]
-        labels = ["None"] + [action_type.label for action_type in compatible]
-        descriptions = ["No action"] + [action_type.description for action_type in compatible]
-        selected = 0
-        unknown = None
-        if resolver is not None:
-            current = f"{resolver.get('plugin')} / {resolver.get('type')}"
-            if current in labels:
-                selected = labels.index(current)
-            else:
-                unknown = current
-                off = not self.document.plugin_enabled(str(resolver.get("plugin")))
-                labels.append(f"{current} ({'plugin turned off' if off else 'not available'})")
-                descriptions.append("")
-                selected = len(labels) - 1
-
         kind_text = {"key": "touch screen key", "knob": "knob with screen area", "button": "round button"}
         action_group = Adw.PreferencesGroup(
             title=f"{humanize_slot(slot)} · page {self.page_name}", description=kind_text[kind]
         )
 
-        def on_action(index):
-            if index == 0:
-                self.document.clear_slot(self.config_name, self.page_name, slot)
-            elif index <= len(compatible):
-                self.document.set_action(self.config_name, self.page_name, slot, compatible[index - 1])
-            else:
-                return  # the unavailable action stays as it is
-            self.refresh_slot(slot)
-            self.refresh_editor()
-            self.changed()
+        # The action is chosen in two steps: the plugin, then one of its actions for this kind of
+        # control. A plugin with one such action is bound at once; otherwise the chosen plugin
+        # is remembered here until an action is picked, and the slot keeps its old action.
+        current_plugin = str(resolver.get("plugin")) if resolver is not None else None
+        current_type = str(resolver.get("type")) if resolver is not None else None
+        slot_key = (self.config_name, self.page_name, slot)
+        chosen = self.chosen_plugin[1] if self.chosen_plugin and self.chosen_plugin[0] == slot_key else None
+        plugin = chosen or current_plugin
 
-        options = [Suggestion(label, description) for label, description in zip(labels, descriptions)]
-        action_group.add(self._picker_row("Action", options, selected, on_action))
+        unknown = None
+        if resolver is not None and not any(
+            (t.plugin, t.type) == (current_plugin, current_type) for t in compatible
+        ):
+            unknown = f"{current_plugin} / {current_type}"
+
+        plugin_names = sorted({action_type.plugin for action_type in compatible})
+        descriptions = {info.name: info.description for info in self.plugins}
+        plugin_options = [Suggestion("None", "No action")] + [
+            Suggestion(name, descriptions.get(name, "")) for name in plugin_names
+        ]
+        if plugin and plugin not in plugin_names:
+            off = not self.document.plugin_enabled(plugin)
+            plugin_options.append(Suggestion(f"{plugin} ({'turned off' if off else 'not available'})"))
+            plugin_selected = len(plugin_options) - 1
+        else:
+            plugin_selected = plugin_names.index(plugin) + 1 if plugin else 0
+
+        def on_plugin(index):
+            if index == 0:
+                self.chosen_plugin = None
+                self.document.clear_slot(self.config_name, self.page_name, slot)
+                self.refresh_slot(slot)
+                self.changed()
+            elif index <= len(plugin_names):
+                name = plugin_names[index - 1]
+                actions = [t for t in compatible if t.plugin == name]
+                if len(actions) == 1 and name != current_plugin:
+                    self.chosen_plugin = None
+                    self.document.set_action(self.config_name, self.page_name, slot, actions[0])
+                    self.refresh_slot(slot)
+                    self.changed()
+                else:
+                    self.chosen_plugin = None if name == current_plugin else (slot_key, name)
+            else:
+                return  # the unavailable plugin stays as it is
+            self.refresh_editor()
+
+        action_group.add(self._picker_row("Plugin", plugin_options, plugin_selected, on_plugin))
+
+        if plugin and plugin in plugin_names:
+            actions = [t for t in compatible if t.plugin == plugin]
+            action_options = [Suggestion(t.type, t.description) for t in actions]
+            if chosen and chosen != current_plugin:
+                action_options.insert(0, Suggestion("Choose an action", f"of {chosen}; the key keeps its action until then"))
+                action_selected = 0
+                offset = 1
+            elif any(t.type == current_type for t in actions):
+                action_selected = next(i for i, t in enumerate(actions) if t.type == current_type)
+                offset = 0
+            else:  # the plugin no longer has this action
+                action_options.append(Suggestion(f"{current_type} (not available)"))
+                action_selected = len(action_options) - 1
+                offset = 0
+
+            def on_action(index):
+                if not offset <= index < offset + len(actions):
+                    return
+                self.chosen_plugin = None
+                self.document.set_action(self.config_name, self.page_name, slot, actions[index - offset])
+                self.refresh_slot(slot)
+                self.refresh_editor()
+                self.changed()
+
+            action_group.add(self._picker_row("Action", action_options, action_selected, on_action))
+        elif unknown:
+            action_group.add(Adw.ActionRow(title="Action", subtitle=current_type))
+
+        if chosen and chosen != current_plugin:
+            page.add(action_group)
+            self.editor_scroll.set_child(page)
+            return  # the settings below belong to the old action
         page.add(action_group)
 
         if resolver is None:
@@ -800,6 +853,7 @@ class ConfigWindow(Adw.ApplicationWindow):
         button.set_tooltip_text(options[selected].description or "Choose")
         row.add_suffix(button)
         row.set_activatable_widget(button)
+        row.on_select = on_select  # for tests
 
         def create_popup(menu_button):
             def on_pick(option):
@@ -1136,11 +1190,18 @@ class ConfigWindow(Adw.ApplicationWindow):
         return True
 
     def quit_application(self):
-        """Close the window and the tray icon, asking about unsaved changes first."""
+        """Quit the editor (the Quit item of the tray menu), asking about unsaved changes first."""
+        self._quitting = True
         self.present()
         self.close()
 
     def _on_close_request(self, *_):
+        # Closing the window only hides it in the tray; the editor quits from the tray menu.
+        # Unsaved changes stay in the hidden window. Without a tray the window could not be
+        # shown again, so closing quits.
+        if self.tray_available and not self._quitting:
+            self.set_visible(False)
+            return True
         if not self.document.dirty or self._closing_confirmed:
             self.get_application().quit()
             return False
@@ -1155,6 +1216,8 @@ class ConfigWindow(Adw.ApplicationWindow):
             if response == "discard" or (response == "save" and self.save()):
                 self._closing_confirmed = True
                 self.close()
+            else:
+                self._quitting = False  # cancelled: closing hides the window again
 
         dialog.connect("response", on_response)
         dialog.present(self)

@@ -90,8 +90,10 @@ exec-once = cd ~/projects/lppy && poetry run python -m lppy.gui --hidden
 
 - **Layout** shows the device: six knobs, twelve touch keys and eight round buttons. Keys and
   knobs are drawn by the same code as on the device (before any state is known, so a volume knob
-  shows "(off)"). Click a control to choose its action, label, icon, settings and gestures. Only
-  actions that fit the control are offered (screen key, knob or button). Pages and
+  shows "(off)"). Click a control to choose its plugin, then one of its actions, and the label,
+  icon, settings and gestures. Only plugins and actions that fit the control are offered
+  (screen key, knob or button); a plugin with one such action binds it at once, otherwise the
+  control keeps its old action until a new one is chosen. Pages and
   configurations can be added and removed.
 - The lists of actions, gestures and suggested values (scenes, entities, sinks, ...) have a
   fuzzy search: words in any order, letters in order (`lvol` finds "living_room volume"), case
@@ -113,7 +115,9 @@ exec-once = cd ~/projects/lppy && poetry run python -m lppy.gui --hidden
   starts it.
 - While the editor runs it has a tray icon (StatusNotifierItem, e.g. waybar or KDE). The dot on
   the icon shows the state of lppy. Left click shows or hides the window; the menu also starts,
-  stops and restarts lppy. The arrow button in the header hides the window to the tray.
+  stops and restarts lppy. Closing the window only hides it to the tray, keeping unsaved
+  changes; the editor quits from **Quit** in the tray menu, which asks about unsaved changes
+  first. Without a tray, closing the window quits.
 
 The file is edited with tomlkit, so comments and the layout of unchanged parts stay as they were.
 The form for each action comes from the `config_fields` of its resolver class, so a new plugin
