@@ -89,6 +89,8 @@ class MonitorCK(MetricMixin, CircleKnob):
 
 
 class SysmonPlugin(LDPlugin):
+    """CPU, memory, temperature, GPU and load of this computer."""
+
     name = "sysmon"
 
     def get_action_resolvers(self):

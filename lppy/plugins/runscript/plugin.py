@@ -4,6 +4,8 @@ from lppy.plugins.runscript.keys import ExecSK
 
 
 class RunScriptPlugin(LDPlugin):
+    """Runs shell commands, optionally showing the result of a state command."""
+
     name = "runscript"
 
     def get_action_resolvers(self):

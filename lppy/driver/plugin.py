@@ -1,3 +1,8 @@
+def plugin_enabled(configuration: dict, name: str) -> bool:
+    """Whether `[plugins.<name>] enabled` is not false (plugins are on unless turned off)."""
+    return configuration.get("plugins", {}).get(name, {}).get("enabled", True) is not False
+
+
 class LDPlugin:
     """A source of actions.
 
@@ -8,6 +13,8 @@ class LDPlugin:
     """
 
     name: str
+    # Settings of `[plugins.<name>]` shown by the editor.
+    settings_fields: tuple = ()
 
     def __init__(self):
         self.app = None
@@ -24,6 +31,17 @@ class LDPlugin:
 
     async def run(self):
         pass
+
+    @classmethod
+    def check_connection(cls, configuration: dict) -> str:
+        """For the editor's "Test" button: connect to the service of the plugin with the
+        settings in `configuration` (the whole file) and describe it, or raise with the reason.
+        Plugins without a service do not override it."""
+        raise NotImplementedError
+
+    @classmethod
+    def can_check_connection(cls) -> bool:
+        return cls.check_connection.__func__ is not LDPlugin.check_connection.__func__
 
     @property
     def has_task(self) -> bool:

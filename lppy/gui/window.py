@@ -2,6 +2,7 @@
 
 import re
 import sys
+import threading
 import tomllib
 
 import gi
@@ -24,10 +25,11 @@ from lppy.gui.model import SERVICE  # noqa: E402
 from lppy.gui.model import ConfigDocument  # noqa: E402
 from lppy.gui.model import GESTURE_LABELS  # noqa: E402
 from lppy.gui.model import VIBRATION_CHOICES  # noqa: E402
-from lppy.gui.model import LazyTable  # noqa: E402
 from lppy.gui.model import discover_action_types  # noqa: E402
-from lppy.gui.model import discover_plugin_settings  # noqa: E402
+from lppy.gui.model import discover_plugins  # noqa: E402
+from lppy.gui.model import fuzzy_filter  # noqa: E402
 from lppy.gui.model import gesture_types  # noqa: E402
+from lppy.driver.action_resolvers import Suggestion  # noqa: E402
 from lppy.gui.model import slot_kind  # noqa: E402
 from lppy.gui.preview import render_slot  # noqa: E402
 from lppy.gui.service import ServiceMonitor  # noqa: E402
@@ -166,7 +168,7 @@ class ConfigWindow(Adw.ApplicationWindow):
         self.set_default_size(1180, 720)
         self.document = document
         self.action_types = action_types
-        self.plugin_settings = discover_plugin_settings()
+        self.plugins = discover_plugins()
         self.config_name = (document.config_names() or ["main"])[0]
         self.page_name = None
         self.selected_slot = "key1"
@@ -200,6 +202,10 @@ class ConfigWindow(Adw.ApplicationWindow):
         toolbar_view.set_content(self.stack)
 
         self.stack.add_titled_with_icon(self._build_layout_page(), "layout", "Layout", "view-grid-symbolic")
+        self.plugins_page = Adw.PreferencesPage()
+        self.stack.add_titled_with_icon(
+            self.plugins_page, "plugins", "Plugins", "application-x-addon-symbolic"
+        )
         self.settings_page = Adw.PreferencesPage()
         self.stack.add_titled_with_icon(
             self.settings_page, "settings", "Settings", "preferences-system-symbolic"
@@ -282,6 +288,7 @@ class ConfigWindow(Adw.ApplicationWindow):
         self.refresh_deck()
         self.refresh_editor()
         self.refresh_settings()
+        self.refresh_plugins()
         self.changed()
 
     # layout page
@@ -478,8 +485,9 @@ class ConfigWindow(Adw.ApplicationWindow):
         resolver = self.current_resolver()
         page = Adw.PreferencesPage()
 
-        compatible = [action_type for action_type in self.action_types if action_type.kind == kind]
+        compatible = [action_type for action_type in self.available_types() if action_type.kind == kind]
         labels = ["None"] + [action_type.label for action_type in compatible]
+        descriptions = ["No action"] + [action_type.description for action_type in compatible]
         selected = 0
         unknown = None
         if resolver is not None:
@@ -488,18 +496,17 @@ class ConfigWindow(Adw.ApplicationWindow):
                 selected = labels.index(current)
             else:
                 unknown = current
-                labels.append(f"{current} (not available)")
+                off = not self.document.plugin_enabled(str(resolver.get("plugin")))
+                labels.append(f"{current} ({'plugin turned off' if off else 'not available'})")
+                descriptions.append("")
                 selected = len(labels) - 1
 
         kind_text = {"key": "touch screen key", "knob": "knob with screen area", "button": "round button"}
         action_group = Adw.PreferencesGroup(
             title=f"{humanize_slot(slot)} · page {self.page_name}", description=kind_text[kind]
         )
-        action_row = Adw.ComboRow(title="Action", model=Gtk.StringList.new(labels))
-        action_row.set_selected(selected)
 
-        def on_action(row, _):
-            index = row.get_selected()
+        def on_action(index):
             if index == 0:
                 self.document.clear_slot(self.config_name, self.page_name, slot)
             elif index <= len(compatible):
@@ -510,8 +517,8 @@ class ConfigWindow(Adw.ApplicationWindow):
             self.refresh_editor()
             self.changed()
 
-        action_row.connect("notify::selected", on_action)
-        action_group.add(action_row)
+        options = [Suggestion(label, description) for label, description in zip(labels, descriptions)]
+        action_group.add(self._picker_row("Action", options, selected, on_action))
         page.add(action_group)
 
         if resolver is None:
@@ -587,27 +594,32 @@ class ConfigWindow(Adw.ApplicationWindow):
             description="Another action for holding the control (½ s) or tapping it twice. "
             "With a double tap set, a single tap waits a moment to tell them apart.",
         )
-        choices = gesture_types(self.action_types)
-        labels = ["None"] + [action_type.label for action_type in choices]
+        choices = gesture_types(self.available_types())
         for gesture, title in GESTURE_LABELS.items():
+            options = [Suggestion("None", "No action")] + [
+                Suggestion(action_type.label, action_type.description) for action_type in choices
+            ]
             current = resolver.get(gesture)
             selected = 0
             if isinstance(current, dict):
                 label = f"{current.get('plugin')} / {current.get('type')}"
-                selected = labels.index(label) if label in labels else 0
-            row = Adw.ComboRow(title=title, model=Gtk.StringList.new(labels))
-            row.set_selected(selected)
+                labels = [option.value for option in options]
+                if label in labels:
+                    selected = labels.index(label)
+                else:
+                    options.append(Suggestion(f"{label} (not available)"))
+                    selected = len(options) - 1
 
-            def on_gesture(combo, _, gesture=gesture):
-                index = combo.get_selected()
+            def on_gesture(index, gesture=gesture):
+                if index > len(choices):
+                    return  # the unavailable action stays as it is
                 action_type = choices[index - 1] if index > 0 else None
                 self.document.set_gesture(resolver, gesture, action_type)
                 self.refresh_editor()
                 self.changed()
 
-            row.connect("notify::selected", on_gesture)
-            group.add(row)
-            if isinstance(current, dict) and selected > 0:
+            group.add(self._picker_row(title, options, selected, on_gesture))
+            if isinstance(current, dict) and 0 < selected <= len(choices):
                 for field in choices[selected - 1].own_fields:
                     field_row = self._field_row(current, field)
                     field_row.set_title(f"{title}: {field.label}" + (" (optional)" if field.optional else ""))
@@ -642,7 +654,10 @@ class ConfigWindow(Adw.ApplicationWindow):
             row.set_tooltip_text(field.help)
 
         def on_text(entry):
-            self.document.set_value(table, field.key, entry.get_text(), remove_if_empty=field.optional)
+            value = entry.get_text()
+            if isinstance(table.get(field.key), int) and value.strip().isdigit():
+                value = int(value)  # keep numbers (a port, ...) numbers in the file
+            self.document.set_value(table, field.key, value, remove_if_empty=field.optional)
             self.changed()
             if on_change:
                 on_change()
@@ -694,28 +709,112 @@ class ConfigWindow(Adw.ApplicationWindow):
         if not suggestions:
             return self._popover_message("Nothing available right now.")
 
-        listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
-        listbox.add_css_class("navigation-sidebar")
-        for suggestion in suggestions:
-            row = Adw.ActionRow(title=suggestion.value, subtitle=suggestion.description, activatable=True)
-            row.set_use_markup(False)
-            if suggestion.value == current:
-                row.add_suffix(Gtk.Image(icon_name="object-select-symbolic"))
-            listbox.append(row)
-
-        def on_activated(_listbox, row):
-            pick(suggestions[row.get_index()].value)
+        def on_pick(suggestion):
             menu_button.popdown()
+            pick(suggestion.value)
 
-        listbox.connect("row-activated", on_activated)
+        return self._search_list(suggestions, current, on_pick)
+
+    def _search_list(self, items, current, on_pick):
+        """A list of `items` (Suggestion: value and description) with a fuzzy search entry
+        above it. Typing filters and sorts it, Enter picks the first match, Down goes into the
+        list (where typing goes on searching)."""
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        search = Gtk.SearchEntry(placeholder_text=f"Search {len(items)} items", hexpand=True)
+        listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.BROWSE)
+        listbox.add_css_class("navigation-sidebar")
         scroll = Gtk.ScrolledWindow(
             hscrollbar_policy=Gtk.PolicyType.NEVER,
             propagate_natural_height=True,
             propagate_natural_width=True,
             max_content_height=420,
+            min_content_width=320,
         )
         scroll.set_child(listbox)
-        return scroll
+        box.append(search)
+        box.append(scroll)
+        shown: list = []
+
+        def fill(query: str):
+            listbox.remove_all()
+            matches = fuzzy_filter(query, items, lambda item: (item.value, item.description))
+            shown[:] = [item for item, _, _ in matches[:SEARCH_LIMIT]]
+            for item, title_positions, description_positions in matches[:SEARCH_LIMIT]:
+                row = Adw.ActionRow(
+                    title=highlight(item.value, title_positions) or " ",
+                    subtitle=highlight(item.description, description_positions),
+                    activatable=True,
+                )
+                row.set_use_markup(True)
+                if item.value == current:
+                    row.add_suffix(Gtk.Image(icon_name="object-select-symbolic"))
+                listbox.append(row)
+            if len(matches) > SEARCH_LIMIT:
+                more = Gtk.ListBoxRow(activatable=False, selectable=False)
+                more.set_child(Gtk.Label(label=f"{len(matches) - SEARCH_LIMIT} more, type to narrow", css_classes=["dim-label"]))
+                listbox.append(more)
+            if not matches:
+                empty = Gtk.ListBoxRow(activatable=False, selectable=False)
+                empty.set_child(Gtk.Label(label="No match", css_classes=["dim-label"], margin_top=6, margin_bottom=6))
+                listbox.append(empty)
+            elif first := listbox.get_row_at_index(0):
+                listbox.select_row(first)
+
+        def on_activate(_entry):
+            selected = listbox.get_selected_row()
+            index = selected.get_index() if selected else 0
+            if index < len(shown):
+                on_pick(shown[index])
+
+        def on_key(_controller, keyval, _keycode, _state):
+            # Down moves into the list; arrows and Enter work there as usual.
+            if keyval == Gdk.KEY_Down and shown:
+                row = listbox.get_row_at_index(min(1, len(shown) - 1))
+                listbox.select_row(row)
+                row.grab_focus()
+                return True
+            return False
+
+        def on_row(_listbox, row):
+            if row.get_index() < len(shown):
+                on_pick(shown[row.get_index()])
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", on_key)
+        search.add_controller(keys)
+        # "changed", not the delayed "search-changed": filtering is quick and feels instant.
+        search.connect("changed", lambda entry: fill(entry.get_text()))
+        search.connect("activate", on_activate)
+        search.set_key_capture_widget(listbox)  # typing while the list has focus goes to the search
+        search.connect("map", lambda entry: entry.grab_focus())
+        listbox.connect("row-activated", on_row)
+        fill("")
+        return box
+
+    def _picker_row(self, title, options, selected, on_select):
+        """A row choosing one of `options` (Suggestions) from a searchable list; for long lists,
+        where a drop-down is hard to use. `on_select(index)` runs after the list closes."""
+        row = Adw.ActionRow(title=title)
+        label = Gtk.Label(label=options[selected].value, ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=30)
+        button = Gtk.MenuButton(valign=Gtk.Align.CENTER, always_show_arrow=True, child=label)
+        button.set_tooltip_text(options[selected].description or "Choose")
+        row.add_suffix(button)
+        row.set_activatable_widget(button)
+
+        def create_popup(menu_button):
+            def on_pick(option):
+                menu_button.popdown()
+                index = options.index(option)
+                if index != selected:
+                    # The editor is built again; let the popover close first.
+                    GLib.idle_add(lambda: on_select(index) and False)
+
+            popover = Gtk.Popover()
+            popover.set_child(self._search_list(options, options[selected].value, on_pick))
+            menu_button.set_popover(popover)
+
+        button.set_create_popup_func(create_popup)
+        return row
 
     def _popover_message(self, text):
         return Gtk.Label(label=text, wrap=True, max_width_chars=40, margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
@@ -776,26 +875,111 @@ class ConfigWindow(Adw.ApplicationWindow):
 
         add_group(self._devices_group())
         add_group(self._config_group())
-        declared = {settings.name for settings in self.plugin_settings}
-        for settings in self.plugin_settings:
-            table = LazyTable(LazyTable(self.document.doc, "plugins"), settings.name)
-            group = Adw.PreferencesGroup(title=f"Plugin “{settings.name}”")
-            for field in settings.fields:
-                group.add(self._field_row(table, field))
+
+    # plugins page
+
+    def available_types(self):
+        """Action types of the plugins that are turned on."""
+        return [action_type for action_type in self.action_types if self.document.plugin_enabled(action_type.plugin)]
+
+    def refresh_plugins(self):
+        page = self.plugins_page
+        for group in list(getattr(self, "_plugin_groups", [])):
+            page.remove(group)
+        self._plugin_groups = []
+
+        def add_group(group):
+            page.add(group)
+            self._plugin_groups.append(group)
+
+        add_group(Adw.PreferencesGroup(
+            description="lppy does not load the plugins that are turned off: their controls stay in "
+            "the file but are left empty. Changes apply after saving and restarting lppy.",
+        ))
+        for info in self.plugins:
+            add_group(self._plugin_group(info))
+
+        # Settings of plugins that are not installed, or older ones (such as plugins.rest).
+        known = {info.name for info in self.plugins}
+        plugins = self.document.doc.get("plugins", {})
+        other = {key: value for key, value in plugins.items() if key not in known and isinstance(value, dict)}
+        for title, table in iter_tables(other, "Settings"):
+            group = Adw.PreferencesGroup(title=title, description=LEGACY_TABLES.get(title, "Not used by any installed plugin"))
             for key, value in table.items():
-                if key not in {field.key for field in settings.fields} and not isinstance(value, dict):
+                if not isinstance(value, dict):
                     group.add(self._value_row(table, key, key))
             add_group(group)
-        plugin_settings = self.document.doc.get("plugins", {})
-        for title, table in iter_tables(plugin_settings, "Plugin"):
-            if title in {f"Plugin “{name}”" for name in declared}:
-                continue
-            group = Adw.PreferencesGroup(title=title)
-            for key, value in table.items():
-                if isinstance(value, dict):
-                    continue
-                group.add(self._value_row(table, key, key))
-            add_group(group)
+
+    def _plugin_group(self, info):
+        uses = self.document.count_plugin_uses(info.name)
+        description = info.description or ""
+        if uses:
+            description += f"{' · ' if description else ''}used by {uses} control{'s' if uses != 1 else ''}"
+        group = Adw.PreferencesGroup(title=info.name, description=description)
+        switch = Gtk.Switch(valign=Gtk.Align.CENTER, active=self.document.plugin_enabled(info.name))
+        switch.set_tooltip_text("Load this plugin")
+        group.set_header_suffix(switch)
+
+        rows = []
+        if info.error:
+            row = Adw.ActionRow(title="Could not be loaded", subtitle=info.error)
+            row.set_subtitle_selectable(True)
+            row.add_css_class("error")
+            group.add(row)
+        table = self.document.plugin_table(info.name)
+        declared = {field.key for field in info.fields}
+        for field in info.fields:
+            rows.append(self._field_row(table, field))
+        for key, value in table.items():
+            if key not in declared and key != "enabled":
+                rows.append(self._value_row(table, key, key))
+        if info.can_check_connection:
+            rows.append(self._connection_row(info))
+        for row in rows:
+            row.set_sensitive(switch.get_active())
+            group.add(row)
+
+        def on_switch(switch, _):
+            self.document.set_plugin_enabled(info.name, switch.get_active())
+            for row in rows:
+                row.set_sensitive(switch.get_active())
+            self.refresh_editor()
+            self.changed()
+
+        switch.connect("notify::active", on_switch)
+        return group
+
+    def _connection_row(self, info):
+        """Connects to the service of the plugin with the settings as they are in the editor."""
+        row = Adw.ActionRow(title="Connection", subtitle="Not tested")
+        button = Gtk.Button(label="Test", valign=Gtk.Align.CENTER)
+        spinner = Gtk.Spinner(valign=Gtk.Align.CENTER)
+        row.add_suffix(spinner)
+        row.add_suffix(button)
+
+        def show(ok: bool, text: str):
+            spinner.stop()
+            button.set_sensitive(True)
+            row.set_subtitle(text)
+            row.remove_css_class("success" if not ok else "error")
+            row.add_css_class("success" if ok else "error")
+            return GLib.SOURCE_REMOVE
+
+        def check(configuration):
+            try:
+                result = (True, f"✓ {info.plugin_class.check_connection(configuration)}")
+            except Exception as error:  # whatever the service answered
+                result = (False, f"✗ {error}")
+            GLib.idle_add(show, *result)
+
+        def on_click(*_):
+            button.set_sensitive(False)
+            spinner.start()
+            row.set_subtitle("Connecting...")
+            threading.Thread(target=check, args=(self.document.doc.unwrap(),), daemon=True).start()
+
+        button.connect("clicked", on_click)
+        return row
 
     def _devices_group(self):
         group = Adw.PreferencesGroup(
@@ -975,6 +1159,25 @@ class ConfigWindow(Adw.ApplicationWindow):
         dialog.connect("response", on_response)
         dialog.present(self)
         return True
+
+
+# A search list shows at most this many rows; typing narrows it down.
+SEARCH_LIMIT = 150
+
+
+def highlight(text: str, positions) -> str:
+    """Pango markup of `text` with the characters at `positions` in bold."""
+    positions = set(positions)
+    return "".join(
+        f"<b>{GLib.markup_escape_text(char)}</b>" if index in positions else GLib.markup_escape_text(char)
+        for index, char in enumerate(text or "")
+    )
+
+
+# Tables of older versions that plugins still read.
+LEGACY_TABLES = {
+    "Settings “rest.homeassistant”": "Older place of the homeassistant token, used while its Token is empty",
+}
 
 
 def iter_tables(table, prefix, path=()):

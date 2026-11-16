@@ -5,6 +5,8 @@ from lppy.plugins.playerctl.keys import PreviousSK
 
 
 class PlayerCtlPlugin(LDPlugin):
+    """Playback of any MPRIS player through playerctl."""
+
     name = "playerctl"
 
     def get_action_resolvers(self):

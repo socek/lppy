@@ -137,3 +137,29 @@ class TestSmallHelpers:
 
     def test_format_time(self):
         assert format_time(61_000_000) == "1:01"
+
+
+def test_disabled_plugins_are_not_loaded(monkeypatch):
+    from lppy.daemon import app as app_module
+    from lppy.driver.plugin import plugin_enabled
+
+    assert plugin_enabled({}, "obs")
+    assert not plugin_enabled({"plugins": {"obs": {"enabled": False}}}, "obs")
+    application = app_module.Application()
+    monkeypatch.setattr(application.configuration, "read", lambda path: {"plugins": {"obs": {"enabled": False}}})
+    application.refresh()
+    assert "obs" not in application.plugins and "discord" in application.plugins
+
+
+def test_connection_checks_report_the_reason():
+    import pytest
+
+    from lppy.plugins.homeassistant.plugin import HomeAssistantPlugin
+    from lppy.plugins.obs.plugin import ObsPlugin
+    from lppy.plugins.pages.plugin import PagePlugin
+
+    assert ObsPlugin.can_check_connection() and not PagePlugin.can_check_connection()
+    with pytest.raises(Exception, match="set url and token"):
+        HomeAssistantPlugin.check_connection({})
+    with pytest.raises(Exception, match="does not answer on localhost:1"):
+        ObsPlugin.check_connection({"plugins": {"obs": {"port": 1}}})

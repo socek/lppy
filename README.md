@@ -93,10 +93,19 @@ exec-once = cd ~/projects/lppy && poetry run python -m lppy.gui --hidden
   shows "(off)"). Click a control to choose its action, label, icon, settings and gestures. Only
   actions that fit the control are offered (screen key, knob or button). Pages and
   configurations can be added and removed.
+- The lists of actions, gestures and suggested values (scenes, entities, sinks, ...) have a
+  fuzzy search: words in any order, letters in order (`lvol` finds "living_room volume"), case
+  and accents ignored (`wieczor` finds "Wieczór"); descriptions are searched by whole words.
+  Enter picks the first match, Down goes into the list.
+- **Plugins** lists every plugin with a switch to turn it off and its settings in
+  `[plugins.<name>]` (such as the OBS host and password, or the Home Assistant address and
+  token): those a plugin declares in `settings_fields` are always shown, and their table is added
+  to the file once a value is set. **Test** connects with the settings as they are in the editor
+  (before saving) and shows the version of OBS / Home Assistant or why it failed. A plugin that
+  is turned off gets `enabled = false`: lppy does not load it, its controls stay in the file but
+  are left empty, and its actions are not offered in the Layout tab.
 - **Settings** edits the devices (serial port and configuration), brightness, partial repaint,
-  vibration, dimming, and the plugin settings in `[plugins]`: those a plugin declares in
-  `settings_fields` are always shown, and their table is added to the file once a value is
-  set.
+  vibration and dimming.
 - **Save** (Ctrl+S) writes the file and keeps the previous one as `ldpy.toml.bak` on the first
   save. While lppy runs, a notification offers to restart it so it reads the new configuration.
 - The header shows whether `lppy.service` (systemd user service) runs, with a switch to start
@@ -140,24 +149,54 @@ suggestion then adds it to the list instead of replacing the text.
 | | `now_playing` | key | album cover and title; touch plays or pauses |
 | | `seek` | knob | position in the song; turning seeks by `step` seconds, press plays or pauses |
 | `playerctl` | `play_pause`, `next`, `previous` | key | any MPRIS player through playerctl |
-| `obs` | `set_scene`, `input_volume` | key, knob | OBS over obs-websocket |
+| `obs` | `set_scene` | key, button | switches to `scene`; green on air, orange in the studio mode preview; `target = "preview"` puts it in the preview |
+| | `transition`, `studio_mode` | key, button | studio mode: transition the preview on air; studio mode on/off |
+| | `record`, `pause_record`, `stream` | key, button | starts and stops recording and streaming (red, with the time); orange while paused or reconnecting |
+| | `replay_buffer`, `save_replay`, `virtual_cam` | key, button | replay buffer on/off and saving it; virtual camera on/off |
+| | `input_mute` | key, button | mutes an audio input (`input_name`) |
+| | `source_visibility` | key, button | shows / hides `source` in `scene` (default: the scene on air) |
+| | `filter` | key, button | turns `filter` of `source` on and off |
+| | `media` | key, button | media source: `play_pause` (default), `restart`, `stop`, `next`, `previous`; shows the position |
+| | `hotkey` | key, button | presses an OBS hotkey by name (`OBSBasic.Screenshot`, ...) |
+| | `screenshot` | key, button | PNG of `source` (default: the scene on air) into `folder` (default: your pictures folder) |
+| | `stats` | key | CPU, FPS and dropped frames; orange when new frames were dropped |
+| | `input_volume` | knob | volume of an audio input (`step` percent per step); press mutes |
+| | `scenes` | knob | turning picks a scene, pressing switches to it |
 | `runscript` | `exec`, `exec_button` | key, button | runs `cmd`; with `state_cmd` shows its result: exit code 0 is on (`on_color`), otherwise `off_color`, the first output line is shown on keys; checked every `interval` seconds |
 | `page` | `choose` | button | switches to `page` |
 | `discord` | `mute`, `deafen`, `mute_button`, `deafen_button` | key, button | mute and deafen in Vesktop, with the state as color |
 | | `speaking` | key | who speaks in your voice channel |
 | | `user_volume` | knob | local volume of one person (`user`: name or id) |
 | `hyprland` | `workspace` | key | switches to a workspace (`3`, `name:web`); highlighted while active |
-| `homeassistant` | `toggle`, `toggle_button` | key, button | toggles an entity (light, switch, scene, ...) |
-| | `state` | key | state of any entity with its unit |
-| | `brightness` | knob | brightness of a light; press toggles it |
+| `homeassistant` | `toggle`, `toggle_button` | key, button | toggles an entity (light, switch, ...); runs scenes and scripts, presses `button`s, locks and unlocks locks (green locked, red unlocked) |
+| | `state` | key | state of any entity with its unit; colored while on |
+| | `service`, `service_button` | key, button | calls any `service` (`light.turn_on`, `notify.phone`, ...) with `data` (JSON or a TOML table), optionally on `entity_id` whose state it shows |
+| | `cover`, `cover_button` | key, button | blinds / garage door: `toggle` (default), `open`, `close`, `stop`; shows the position |
+| | `media`, `media_button` | key, button | media player: `play_pause` (default), `next`, `previous`, `mute`, `power`; shows the title |
+| | `select` | key | next option of an `input_select` / `select` |
+| | `chart` | key | numeric sensor with a chart of the last `hours` (default 24) from the history |
+| | `brightness`, `color_temp`, `hue` | knob | light brightness, white temperature (K) and color; press toggles it |
+| | `cover_position` | knob | position of a cover |
+| | `climate` | knob | target temperature, with the current one; press turns the thermostat on / off |
+| | `media_volume` | knob | volume of a media player; press mutes |
+| | `fan_speed`, `number` | knob | fan speed in percent; value of an `input_number` / `number` |
+| | `select_knob` | knob | turning goes through the options of a select |
 | `sysmon` | `monitor`, `monitor_knob` | key, knob | `cpu`, `memory`, `temperature` (`sensor`), `gpu` (amdgpu or nvidia-smi) or `load`, with a chart on keys |
 
-Plugin settings:
+Plugin settings (also on the Plugins tab of the editor):
 
 ```toml
+[plugins.discord]
+enabled = false        # any plugin: do not load it
+
 [plugins.homeassistant]
 url = "http://homeassistant.local:8123"
 token = "..."          # a long-lived access token
+
+[plugins.obs]            # OBS: Tools, WebSocket Server Settings
+host = "localhost"
+port = 4455
+secret = "..."         # the server password
 
 [plugins.hyprland.auto_pages]
 # window class (regular expression for the whole class) = page
@@ -172,6 +211,11 @@ showed before when focus moves to a window without a page (unless the page was c
 `$XDG_RUNTIME_DIR/vesktop-mute.sock` (commands `status`, `toggle`, `toggle-deafen`, `voice`,
 `volume <user id> <change>`, ...). The Hyprland plugin finds the running instance itself, so it
 also works when lppy runs as a systemd service without `HYPRLAND_INSTANCE_SIGNATURE`.
+
+The OBS button actions are named `<action>_button` (`record_button`, `set_scene_button`, ...).
+Stopping a stream by a stray touch is easy, so `stream` fits the `hold` gesture better than a tap.
+OBS state is fetched once per 0.2 s for all keys together, and a request waits at most 2 s, so a
+hanging OBS does not stop the deck.
 
 ## Loupedeck Live protocol
 

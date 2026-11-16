@@ -18,6 +18,7 @@ from lppy.driver.consts import DEFAULT_CONFIGURATION_PATH
 from lppy.driver.consts import State
 from lppy.driver.devices import LoupeDeckLive
 from lppy.driver.plugin import LDPlugin
+from lppy.driver.plugin import plugin_enabled
 from lppy.driver.tasks import communicate
 from lppy.driver.tasks import repaint_task
 from lppy.driver.tasks import state_task
@@ -68,6 +69,9 @@ class Application:
         self._configuration = self.configuration.read(DEFAULT_CONFIGURATION_PATH)
 
         for plugin_class in get_plugins():
+            if not plugin_enabled(self._configuration, plugin_class.name):
+                print(f"Plugin {plugin_class.name} is disabled")
+                continue
             plugin = plugin_class()
             plugin.setUp(self, self._configuration)
             self.plugins[plugin.name] = plugin

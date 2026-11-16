@@ -84,18 +84,27 @@ class Page:
         self.configuration = configuration
         configs = configuration.get("action_resolvers", {})
         for key, action_resolver_configuration in configs.items():
-            self.action_resolvers[key] = self._create_resolver(key, action_resolver_configuration)
-            extra = {
-                gesture: self._create_resolver(key, action_resolver_configuration[gesture])
-                for gesture in GESTURES
-                if isinstance(action_resolver_configuration.get(gesture), dict)
-            }
+            resolver = self._create_resolver(key, action_resolver_configuration)
+            if resolver is None:
+                continue
+            self.action_resolvers[key] = resolver
+            extra = {}
+            for gesture in GESTURES:
+                if isinstance(action_resolver_configuration.get(gesture), dict):
+                    gesture_resolver = self._create_resolver(key, action_resolver_configuration[gesture])
+                    if gesture_resolver is not None:
+                        extra[gesture] = gesture_resolver
             if extra:
                 self.gestures[key] = Gesture(self, key, **extra)
 
     def _create_resolver(self, key: str, configuration: dict):
-        plugin = self.device.application.plugins[configuration["plugin"]]
-        resolver = plugin.get_action_resolvers()[configuration["type"]]()
+        """The resolver for `configuration`, or None when its plugin is disabled or unknown."""
+        plugin = self.device.application.plugins.get(configuration.get("plugin"))
+        resolver_class = plugin.get_action_resolvers().get(configuration.get("type")) if plugin else None
+        if resolver_class is None:
+            print(f"[{key}: {configuration.get('plugin')} / {configuration.get('type')} is not available, skipped]")
+            return None
+        resolver = resolver_class()
         resolver.plugin = plugin
         resolver.setUp(self, key, {"name": "", **configuration})
         return resolver

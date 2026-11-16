@@ -7,6 +7,8 @@ from lppy.plugins.spotify.now_playing import SeekCK
 
 
 class SpotifyPlugin(LDPlugin):
+    """Spotify over D-Bus: playback, the album cover and seeking."""
+
     name = "spotify"
 
     def get_action_resolvers(self):

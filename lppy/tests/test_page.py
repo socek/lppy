@@ -121,3 +121,9 @@ def test_gesture_resolvers_get_state_updates(monkeypatch):
 def test_resolvers_know_their_plugin(monkeypatch):
     page = setup({"key1": key("main")}, monkeypatch)
     assert page.action_resolvers["key1"].plugin is PLUGIN
+
+
+def test_actions_of_missing_plugins_are_skipped(monkeypatch):
+    page = setup({"key1": {"plugin": "off", "type": "x"}, "key2": key("main", hold={"plugin": "off", "type": "x"})}, monkeypatch)
+    assert list(page.action_resolvers) == ["key2"]
+    assert "key2" not in page.gestures

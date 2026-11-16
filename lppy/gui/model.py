@@ -6,6 +6,7 @@ stay as they were.
 
 import os
 import tomllib
+import unicodedata
 from dataclasses import dataclass
 from importlib import import_module
 from os.path import dirname
@@ -66,15 +67,40 @@ class ActionType:
 
 
     @property
+    def description(self) -> str:
+        """First paragraph of the docstring of the resolver or of its plugin's classes (the
+        generated OBS classes have none of their own), not of the lppy base classes."""
+        for cls in self.resolver.__mro__:
+            if cls.__module__.startswith("lppy.driver") or cls is object:
+                break
+            if cls.__dict__.get("__doc__"):
+                return first_paragraph(cls.__doc__)
+        return ""
+
+    @property
     def own_fields(self) -> tuple[ConfigField, ...]:
         """The settings of the action alone, without those of its kind (for gestures)."""
         return tuple(getattr(self.resolver, "config_fields", ()))
 
 
 @dataclass(frozen=True)
-class PluginSettings:
+class PluginInfo:
+    """A plugin as the Plugins tab shows it. `error` is set when it could not be loaded; then
+    `name` is its module name and there is no class."""
+
     name: str
+    description: str
     fields: tuple[ConfigField, ...]
+    plugin_class: type | None = None
+    error: str | None = None
+
+    @property
+    def can_check_connection(self) -> bool:
+        return self.plugin_class is not None and self.plugin_class.can_check_connection()
+
+
+def first_paragraph(text: str | None) -> str:
+    return " ".join((text or "").strip().split("\n\n")[0].split())
 
 
 def resolver_kind(resolver: type) -> str | None:
@@ -107,13 +133,15 @@ def iter_plugin_classes():
                 yield module_name, obj
 
 
-def discover_plugin_settings() -> list[PluginSettings]:
-    """Settings that plugins declare for `[plugins.<name>]`."""
+def discover_plugins() -> list[PluginInfo]:
+    """Every plugin, with what it declares for `[plugins.<name>]`."""
     result = []
-    for _, plugin in iter_plugin_classes():
-        if isinstance(plugin, type) and getattr(plugin, "settings_fields", ()):
-            result.append(PluginSettings(plugin.name, tuple(plugin.settings_fields)))
-    return sorted(result, key=lambda settings: settings.name)
+    for module_name, plugin in iter_plugin_classes():
+        if isinstance(plugin, Exception):
+            result.append(PluginInfo(module_name, "", (), error=str(plugin)))
+        else:
+            result.append(PluginInfo(plugin.name, first_paragraph(plugin.__doc__), tuple(plugin.settings_fields), plugin))
+    return sorted(result, key=lambda info: info.name)
 
 
 def discover_action_types() -> tuple[list[ActionType], list[str]]:
@@ -300,6 +328,40 @@ class ConfigDocument:
     def plugin_settings(self) -> Table:
         return self._table(self.doc, "plugins")
 
+    def plugin_table(self, name: str) -> "LazyTable":
+        """`[plugins.<name>]`, added to the file only when a value is stored."""
+        return LazyTable(LazyTable(self.doc, "plugins"), name)
+
+    def count_plugin_uses(self, name: str) -> int:
+        """How many controls and gestures of all configurations use plugin `name`."""
+        count = 0
+        for config in self.doc.get("configs", {}).values():
+            for page in config.get("pages", {}).values():
+                for resolver in page.get("action_resolvers", {}).values():
+                    for table in [resolver, *(resolver.get(gesture) for gesture in GESTURES)]:
+                        if isinstance(table, dict) and table.get("plugin") == name:
+                            count += 1
+        return count
+
+    def plugin_enabled(self, name: str) -> bool:
+        return self.plugin_table(name).get("enabled", True) is not False
+
+    def set_plugin_enabled(self, name: str, enabled: bool):
+        """Plugins are on unless `enabled = false`, so turning one on removes the key (and the
+        table, when nothing else is left in it)."""
+        if not enabled:
+            self.set_value(self.plugin_table(name), "enabled", False)
+            return
+        plugins = self.doc.get("plugins")
+        if plugins is None or name not in plugins or "enabled" not in plugins[name]:
+            return
+        del plugins[name]["enabled"]
+        if not plugins[name]:
+            del plugins[name]
+        if not plugins:
+            del self.doc["plugins"]
+        self.dirty = True
+
 
 class LazyTable:
     """A table that is added to `parent` only when a value is first stored in it.
@@ -365,3 +427,103 @@ def separate_tables(text: str, headers: list[str]) -> str:
         if following is not None and lines[following - 1].strip():
             lines.insert(following, "")
     return "\n".join(lines)
+
+
+# Fuzzy search of the lists in the editor.
+
+_FOLDED = {"ł": "l", "Ł": "l", "ß": "s", "đ": "d", "ø": "o"}
+
+
+def fold(char: str) -> str:
+    """`char` lower case and without accents ("Ó" -> "o"), always one character, so the
+    positions in the folded text are those of the original."""
+    if char in _FOLDED:
+        return _FOLDED[char]
+    base = "".join(part for part in unicodedata.normalize("NFD", char) if not unicodedata.combining(part))
+    return (base[:1] or char).lower()
+
+
+def _is_word_start(text: str, index: int) -> bool:
+    return index == 0 or not text[index - 1].isalnum() or (text[index - 1].islower() and text[index].isupper())
+
+
+def _match_word(word: str, original: str, text: str, loose: bool = True) -> tuple[float, list[int]] | None:
+    index = text.find(word)
+    if index >= 0:  # as a whole: best when at the start of a word
+        score = 100 + 10 * len(word) - min(index, 30) + (40 if _is_word_start(original, index) else 0)
+        return score, list(range(index, index + len(word)))
+    if not loose:
+        return None
+    # Letters in order, e.g. "lvol" in "living_room volume"; consecutive letters and word
+    # starts count more, gaps less.
+    positions: list[int] = []
+    score = 0.0
+    start = 0
+    for char in word:
+        index = text.find(char, start)
+        if index < 0:
+            return None
+        # Prefer the start of a later word to a letter in the middle of this one.
+        for later in range(index, len(text)):
+            if text[later] == char and _is_word_start(original, later):
+                index = later
+                break
+        if positions and index == positions[-1] + 1:
+            score += 10
+        elif _is_word_start(original, index):
+            score += 8
+        else:
+            score += 1
+        score -= min(index - start, 10) * 0.3
+        positions.append(index)
+        start = index + 1
+    return score, positions
+
+
+def fuzzy_match(query: str, text: str, loose: bool = True) -> tuple[float, list[int]] | None:
+    """(score, matched positions) of `text` for `query`, or None when it does not match.
+
+    Every word of the query must match, in any order: as a whole, or (when `loose`) as letters
+    in order. Case and accents do not matter ("wieczor" finds "Wieczór").
+    """
+    words = "".join(fold(char) for char in query).split()
+    if not words:
+        return 0.0, []
+    folded = "".join(fold(char) for char in text)
+    total = 0.0
+    positions: set[int] = set()
+    for word in words:
+        match = _match_word(word, text, folded, loose)
+        if match is None:
+            return None
+        total += match[0]
+        positions.update(match[1])
+    return total, sorted(positions)
+
+
+def fuzzy_filter(query: str, items: list, texts) -> list[tuple[object, list[int], list[int]]]:
+    """`items` matching `query`, best first: (item, positions in its first text, positions in
+    its second). `texts(item)` gives (title, description); a match in the title counts more,
+    and in the description only whole words of the query match.
+    Without a query the order of `items` is kept."""
+    results = []
+    for order, item in enumerate(items):
+        title, description = texts(item)
+        title_match = fuzzy_match(query, title)
+        # Letters spread over a sentence match almost anything: descriptions need whole words.
+        description_match = fuzzy_match(query, description, loose=False) if description else None
+        both = fuzzy_match(query, f"{title} {description}", loose=False) if description else None
+        if title_match:
+            score, title_positions, description_positions = title_match[0] * 2, title_match[1], []
+        elif both or description_match:
+            match = both or description_match
+            assert match
+            offset = len(title) + 1
+            score = match[0]
+            title_positions = [index for index in match[1] if index < len(title)] if both else []
+            description_positions = [index - offset for index in match[1] if index >= offset] if both else match[1]
+        else:
+            continue
+        results.append((-score if query.strip() else 0, order, item, title_positions, description_positions))
+    results.sort(key=lambda result: (result[0], result[1]))
+    return [(item, title_positions, description_positions) for _, _, item, title_positions, description_positions in results]
