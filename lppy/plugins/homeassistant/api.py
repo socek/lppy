@@ -1,6 +1,10 @@
 """A small client of the Home Assistant REST API (https://developers.home-assistant.io/docs/api/rest)."""
 
 import json
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from urllib.parse import quote
 import tomllib
 from asyncio import to_thread
 from os.path import expanduser
@@ -86,9 +90,53 @@ class HomeAssistant:
     async def state(self, entity_id: str) -> dict | None:
         return (await self.states()).get(entity_id)
 
-    async def call_service(self, domain: str, service: str, **data):
+    async def call_service(self, domain: str, service: str, **data) -> bool:
+        """Call a service; whether Home Assistant accepted it."""
         try:
             await to_thread(self._call, "POST", f"/api/services/{domain}/{service}", data)
+            return True
         except HomeAssistantError as error:
             print(f"[homeassistant: {error}]")
-        self._states_until = 0.0  # show the result on the next update
+            return False
+        finally:
+            self._states_until = 0.0  # show the result on the next update
+
+    def get_services_now(self) -> list[dict]:
+        """[{"domain": "light", "services": {"turn_on": {"name": ..., ...}}}, ...]"""
+        return self._call("GET", "/api/services")
+
+    async def history(self, entity_id: str, hours: float) -> list[tuple[float, float]]:
+        """(unix time, value) of the numeric states of `entity_id` in the last `hours`."""
+        start = datetime.now(UTC) - timedelta(hours=hours)
+        path = (
+            f"/api/history/period/{quote(start.isoformat())}?filter_entity_id={quote(entity_id)}"
+            "&minimal_response&no_attributes"
+        )
+        try:
+            answer = await to_thread(self._call, "GET", path)
+        except HomeAssistantError as error:
+            print(f"[homeassistant: {error}]")
+            return []
+        points = []
+        for item in answer[0] if answer else []:
+            try:
+                changed = item.get("last_changed") or item.get("last_updated")
+                points.append((datetime.fromisoformat(changed).timestamp(), float(item["state"])))
+            except (KeyError, TypeError, ValueError):
+                pass  # "unavailable", "unknown", ...
+        return points
+
+
+def resample(points: list[tuple[float, float]], start: float, end: float, count: int) -> list[float]:
+    """`count` values evenly spread from `start` to `end`: each the last value known at its
+    time (a sensor reports only changes). Times before the first point get the first value."""
+    if not points:
+        return []
+    values = []
+    index = 0
+    for number in range(count):
+        moment = start + (end - start) * number / max(count - 1, 1)
+        while index + 1 < len(points) and points[index + 1][0] <= moment:
+            index += 1
+        values.append(points[index][1])
+    return values
