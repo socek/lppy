@@ -42,7 +42,7 @@ plugin action bound to every key and knob. Device configuration options handled 
 
 | Option | Default | Meaning |
 |---|---|---|
-| `brightness` | not set | screen brightness sent on connect |
+| `brightness` | `10` | screen brightness sent on connect |
 | `partial_repaint` | `true` | send only changed screen areas; `false` sends the whole screen on every change |
 | `connection` | `{}` | extra arguments for the serial connection, such as `baudrate` |
 | `vibration` | off | vibrate when a screen key with an action is touched: `short`, `medium`, `long`, `low`, `short_low`, `short_lower`, `lower`, `lowest`, `buzz` |

@@ -1,3 +1,4 @@
+from asyncio import IncompleteReadError
 from asyncio import StreamReader
 from asyncio import StreamWriter
 from asyncio import sleep
@@ -52,6 +53,12 @@ Sec-WebSocket-Accept: EqLgCGt60oQVT7QwxrLOg5p16PA=\r
 """
 
 
+DEFAULT_BRIGHTNESS = 10
+# The device drops frames sent right after the handshake, so the whole screen is painted again
+# this many seconds after connecting.
+RESYNC_DELAY = 1.5
+
+
 class LPDevice:
     timeout = 1
     retries = 2
@@ -86,6 +93,7 @@ class LPDevice:
         }
         self.screen = self._new_image()
         self._painted_page: str | None = None
+        self._resync_at: float | None = None
         self._index_by_name = {name: index for index, name in self.button_indexes.items()}
         self.partial_repaint = True
         self.pages = {}
@@ -123,6 +131,9 @@ class LPDevice:
     async def repaint_buffer(self):
         page = self.pages[self.current_page]
         full_repaint = self.current_page != self._painted_page
+        if self._resync_at is not None and monotonic() >= self._resync_at:
+            self._resync_at = None
+            full_repaint = True
         if full_repaint:
             # Another page was on the screen: start from black and paint every resolver.
             self._painted_page = self.current_page
@@ -166,12 +177,21 @@ class LPDevice:
                 )
                 self.writer.write(HANDSHAKE)
                 await wait_for(self.writer.drain(), timeout=self.timeout)
+                # read() may return only a part of the answer; wait for all of it
                 response = await wait_for(
-                    self.reader.read(len(HANDSHAKE_RESPONSE)), timeout=self.timeout
+                    self.reader.readexactly(len(HANDSHAKE_RESPONSE)), timeout=self.timeout
                 )
-                return response == HANDSHAKE_RESPONSE
-            except TimeoutError:
+                if response != HANDSHAKE_RESPONSE:
+                    print("Unexpected handshake response, trying again...")
+                    self._close()
+                    continue
+                # Nothing is on the screen yet, whatever was painted before.
+                self._painted_page = None
+                self._resync_at = monotonic() + RESYNC_DELAY
+                return True
+            except (TimeoutError, IncompleteReadError):
                 print("Connection not responding, trying again...")
+                self._close()
             except SerialException:
                 print(f"Filename does not exists {self.url}")
                 self.state = False
@@ -179,9 +199,16 @@ class LPDevice:
         self.state = False
         return False
 
+    def _close(self):
+        """Drop a half opened connection so that the next try starts clean."""
+        if self.writer:
+            self.writer.close()
+        self.reader = self.writer = None
+
     async def send_configuration(self):
         assert self.configuration
-        await self.set_brightness(self.configuration.get("brightness"))
+        # Always sent: lppy sets brightness 0 on exit and the device keeps it until told otherwise.
+        await self.set_brightness(self.configuration.get("brightness", DEFAULT_BRIGHTNESS))
         self._button_colors = {}
         await self.refresh_button_color()
 
@@ -208,7 +235,7 @@ class LPDevice:
     async def wake_up(self):
         self.idle = False
         assert self.configuration
-        await self.set_brightness(self.configuration.get("brightness", 10))
+        await self.set_brightness(self.configuration.get("brightness", DEFAULT_BRIGHTNESS))
         await self.refresh_button_color()
 
     async def write(
